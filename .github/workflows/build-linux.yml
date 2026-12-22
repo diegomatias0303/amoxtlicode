@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   build-linux:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -20,7 +20,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y \
-            build-essential pkg-config clang \
+            build-essential pkg-config clang file fuse \
             libasound2-dev libvulkan-dev \
             libx11-dev libxcb1-dev libxcursor-dev libxrandr-dev libxi-dev \
             libwayland-dev libavcodec-dev libavformat-dev libavutil-dev \
@@ -38,19 +38,38 @@ jobs:
             ~/.cargo/registry/cache/
             ~/.cargo/git/db/
             target/
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-ubuntu22-cargo-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-cargo-
+            ${{ runner.os }}-ubuntu22-cargo-
 
       - name: Build release binary
         run: cargo build --release
 
-      - name: Package Linux release
+      - name: Package Linux tar.gz release
         run: |
           chmod +x package-linux.sh install.sh
           ./package-linux.sh
 
-      - name: Upload Linux archive to Release
+      - name: Package Universal AppImage (bundles FFmpeg & deps)
+        run: |
+          curl -fsSL -o linuxdeploy-x86_64.AppImage \
+            https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage
+          chmod +x linuxdeploy-x86_64.AppImage
+
+          mkdir -p AppDir/usr/bin AppDir/usr/share/amoxlicode/assets
+          cp target/release/amoxlicode AppDir/usr/bin/amoxlicode
+          cp -r assets/* AppDir/usr/share/amoxlicode/assets/
+
+          APPIMAGE_EXTRACT_AND_RUN=1 ./linuxdeploy-x86_64.AppImage \
+            --appdir AppDir \
+            --executable AppDir/usr/bin/amoxlicode \
+            --desktop-file amoxlicode.desktop \
+            --icon-file assets/icon.png \
+            --output appimage
+
+          mv AmoxliCode*.AppImage AmoxliCode_Linux_x86_64.AppImage
+
+      - name: Upload Linux packages to Release
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -59,4 +78,4 @@ jobs:
             gh release create "$TAG" --title "AmoxliCode $TAG" --generate-notes
           fi
           ARCHIVE="$(ls AmoxliCode_*Linux_x86_64.tar.gz AmoxliCode_Linux_x86_64.tar.gz 2>/dev/null | head -n 1)"
-          gh release upload "$TAG" "$ARCHIVE" --clobber
+          gh release upload "$TAG" "$ARCHIVE" AmoxliCode_Linux_x86_64.AppImage --clobber

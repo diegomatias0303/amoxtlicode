@@ -50,7 +50,8 @@ fi
 # 3. Instalar acceso directo .desktop
 if [ -f "$SCRIPT_DIR/amoxlicode.desktop" ]; then
     echo "[*] Registrando acceso directo en $DESKTOP_DIR/amoxlicode.desktop..."
-    install -m 644 "$SCRIPT_DIR/amoxlicode.desktop" "$DESKTOP_DIR/amoxlicode.desktop"
+    sed "s|^Exec=amoxlicode|Exec=$BIN_DIR/amoxlicode|" "$SCRIPT_DIR/amoxlicode.desktop" > "$DESKTOP_DIR/amoxlicode.desktop"
+    chmod 644 "$DESKTOP_DIR/amoxlicode.desktop"
     if command -v update-desktop-database >/dev/null 2>&1; then
         update-desktop-database "$DESKTOP_DIR" 2>/dev/null || true
     fi
