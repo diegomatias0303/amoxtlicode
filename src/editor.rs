@@ -63,6 +63,7 @@ pub enum MenuAction {
     // Archivo
     New,
     Open,
+    OpenFolder,
     OpenRecent(usize),
     Save,
     SaveAs,
@@ -95,6 +96,7 @@ pub enum MenuAction {
     ZoomOut,
     ZoomReset,
     ToggleTerminal,
+    ToggleExplorer,
 
     // Lenguaje
     SetLanguage(Language),
@@ -104,6 +106,9 @@ pub enum MenuAction {
 
     // Configuración
     SelectTheme(crate::settings::ThemeName),
+    SelectCssPreset(crate::css_theme::CssPreset),
+    EditCustomCss,
+    ReloadCustomCss,
     ChooseBackground,
     ClearBackground,
     ResetColors,
@@ -134,7 +139,7 @@ pub struct MenuRow {
 
 pub type ToolbarItem = (&'static str, Option<TopMenu>, Option<MenuAction>, f32, f32);
 
-pub const TOOLBAR_ITEMS: [ToolbarItem; 8] = [
+pub const TOOLBAR_ITEMS: [ToolbarItem; 9] = [
     ("Archivo", Some(TopMenu::Archivo), None, 12.0, 88.0),
     ("Editar", Some(TopMenu::Editar), None, 88.0, 156.0),
     ("Buscar", Some(TopMenu::Buscar), None, 156.0, 224.0),
@@ -143,6 +148,7 @@ pub const TOOLBAR_ITEMS: [ToolbarItem; 8] = [
     ("Configuración", Some(TopMenu::Configuracion), None, 350.0, 476.0),
     ("▶ Ejecutar", None, Some(MenuAction::RunCode), 476.0, 578.0),
     (">_ Terminal", None, Some(MenuAction::ToggleTerminal), 578.0, 688.0),
+    ("📁 Archivos", None, Some(MenuAction::ToggleExplorer), 688.0, 796.0),
 ];
 
 /// Elementos interactivos del panel dock inferior de ejecución y terminal
@@ -168,6 +174,9 @@ pub enum TerminalHit {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PanelAction {
     SelectTheme(crate::settings::ThemeName),
+    SelectCssPreset(crate::css_theme::CssPreset),
+    EditCustomCss,
+    ReloadCustomCss,
     ChooseBackground,
     ClearBackground,
     CycleEditorOpacity,
@@ -413,6 +422,11 @@ pub struct TextState {
     pub terminal_buffer: Buffer,
     pub terminal_input_buffer: Buffer,
     pub terminal_focused: bool,
+    pub file_tree: crate::file_tree::FileTree,
+    pub file_tree_header_buffer: Buffer,
+    pub file_tree_filter_buffer: Buffer,
+    pub file_tree_buffer: Buffer,
+    menu_open_instant: std::time::Instant,
 }
 
 impl TextState {
@@ -437,6 +451,12 @@ impl TextState {
         let terminal_btn_close_buffer = Buffer::new(&mut font_system, Metrics::new(12.0, 16.0));
         let terminal_buffer = Buffer::new(&mut font_system, term_metrics);
         let terminal_input_buffer = Buffer::new(&mut font_system, term_metrics);
+        let mut file_tree_header_buffer = Buffer::new(&mut font_system, Metrics::new(12.5, 18.0));
+        file_tree_header_buffer.set_wrap(&mut font_system, Wrap::None);
+        let mut file_tree_filter_buffer = Buffer::new(&mut font_system, Metrics::new(12.5, 18.0));
+        file_tree_filter_buffer.set_wrap(&mut font_system, Wrap::None);
+        let mut file_tree_buffer = Buffer::new(&mut font_system, Metrics::new(13.0, crate::file_tree::TREE_ROW_HEIGHT));
+        file_tree_buffer.set_wrap(&mut font_system, Wrap::None);
         let mut first_doc = Document::new(
             &mut font_system,
             metrics,
@@ -584,6 +604,11 @@ impl TextState {
             terminal_buffer,
             terminal_input_buffer,
             terminal_focused: false,
+            file_tree: crate::file_tree::FileTree::new(),
+            file_tree_header_buffer,
+            file_tree_filter_buffer,
+            file_tree_buffer,
+            menu_open_instant: std::time::Instant::now(),
         };
         state.terminal.font_scale = state.settings.terminal_font_scale;
         state.rebuild_toolbar_buffer();
@@ -614,7 +639,223 @@ impl TextState {
     }
 
     pub fn has_active_animation(&self) -> bool {
-        self.anim_time < self.tooltip_expiration || self.search_result_marker.is_some()
+        self.anim_time < self.tooltip_expiration
+            || self.search_result_marker.is_some()
+            || self.settings.css.has_continuous_animation()
+            || self.file_tree.is_animating()
+            || (self.menu_open() && self.menu_anim_progress() < 0.999)
+    }
+
+    pub fn tree_offset_x(&self) -> f32 {
+        self.file_tree.effective_width()
+    }
+
+    pub fn menu_anim_progress(&self) -> f32 {
+        let dur = self.settings.css.menu_transition_secs.max(0.001);
+        let raw = (self.menu_open_instant.elapsed().as_secs_f32() / dur).clamp(0.0, 1.0);
+        1.0 - (1.0 - raw).powi(3)
+    }
+
+    pub fn set_css_preset(&mut self, preset: crate::css_theme::CssPreset) {
+        self.settings.set_css_preset(preset);
+        self.settings.save();
+        self.apply_css_refresh();
+    }
+
+    pub fn poll_css_hot_reload(&mut self) -> bool {
+        if self.settings.css.poll_hot_reload() {
+            self.settings.theme = if self.settings.css.is_light {
+                crate::settings::ThemeName::Light
+            } else {
+                crate::settings::ThemeName::OneDark
+            };
+            self.apply_css_refresh();
+            return true;
+        }
+        false
+    }
+
+    pub fn force_reload_css(&mut self) {
+        self.settings.css_preset = crate::css_theme::CssPreset::CustomCss;
+        let _ = self.settings.css.force_reload_custom();
+        self.settings.theme = if self.settings.css.is_light {
+            crate::settings::ThemeName::Light
+        } else {
+            crate::settings::ThemeName::OneDark
+        };
+        self.settings.save();
+        self.apply_css_refresh();
+    }
+
+    fn apply_css_refresh(&mut self) {
+        self.dirty = true;
+        self.rebuild_toolbar_buffer();
+        self.rebuild_tab_buffer();
+        self.rebuild_status_buffer();
+        if self.panel_open {
+            self.rebuild_panel_buffer();
+        }
+        if self.menu_open() {
+            self.rebuild_menu_buffer();
+        }
+        if self.terminal.is_open {
+            self.rebuild_terminal_buffer();
+        }
+        if self.file_tree.is_open {
+            self.rebuild_file_tree_buffer();
+        }
+    }
+
+    pub fn toggle_file_tree(&mut self) {
+        let cur_file = self.active_file_path();
+        self.file_tree.toggle(cur_file.as_deref());
+        self.update_viewport_sizes();
+        self.rebuild_toolbar_buffer();
+        self.rebuild_file_tree_buffer();
+    }
+
+    pub fn open_folder_in_tree(&mut self, dir: PathBuf) {
+        self.file_tree.set_root(dir);
+        self.update_viewport_sizes();
+        self.rebuild_toolbar_buffer();
+        self.rebuild_file_tree_buffer();
+    }
+
+    pub fn rebuild_file_tree_buffer(&mut self) {
+        let w = crate::file_tree::TREE_WIDTH;
+        let list_h = (self.editor_bottom()
+            - TOP_OFFSET
+            - crate::file_tree::TREE_HEADER_HEIGHT
+            - crate::file_tree::TREE_FILTER_HEIGHT)
+            .max(40.0);
+
+        let base_attrs = Attrs::new().family(Family::Monospace);
+        let fg_u8 = self.settings.css.editor.fg;
+        let normal_color = Color::rgb(fg_u8[0], fg_u8[1], fg_u8[2]);
+        let dim_color = if self.settings.css.is_light {
+            Color::rgb(110, 120, 140)
+        } else {
+            Color::rgb(130, 140, 165)
+        };
+        let acc = self.settings.css.accent;
+        let accent_color = Color::rgb(
+            (acc[0] * 255.0) as u8,
+            (acc[1] * 255.0) as u8,
+            (acc[2] * 255.0) as u8,
+        );
+
+        // 1. Header: título de carpeta + rama Git + acciones
+        let title = self.file_tree.root_title();
+        let short_title: String = if title.chars().count() > 14 {
+            format!("{}…", title.chars().take(13).collect::<String>())
+        } else {
+            title
+        };
+        let branch_str = self
+            .file_tree
+            .git_branch
+            .as_deref()
+            .map(|b| {
+                let sb: String = b.chars().take(9).collect();
+                format!(" ⎇ {sb}")
+            })
+            .unwrap_or_default();
+        self.file_tree_header_buffer
+            .set_size(&mut self.font_system, w - 12.0, crate::file_tree::TREE_HEADER_HEIGHT);
+        let header_spans = [
+            (" 📂 ", base_attrs.color(accent_color)),
+            (short_title.as_str(), base_attrs.color(normal_color)),
+            (branch_str.as_str(), base_attrs.color(accent_color)),
+        ];
+        self.file_tree_header_buffer
+            .set_rich_text(&mut self.font_system, header_spans, Shaping::Advanced);
+        self.file_tree_header_buffer
+            .shape_until_scroll(&mut self.font_system);
+
+        // 2. Filtro rápido
+        self.file_tree_filter_buffer
+            .set_size(&mut self.font_system, w - 20.0, crate::file_tree::TREE_FILTER_HEIGHT);
+        let (filter_txt, filter_col) = if self.file_tree.filter_query.is_empty() && !self.file_tree.filter_focused {
+            ("🔍 Filtrar archivos...".to_string(), dim_color)
+        } else if self.file_tree.filter_focused {
+            (format!("🔍 {}_", self.file_tree.filter_query), normal_color)
+        } else {
+            (format!("🔍 {}", self.file_tree.filter_query), normal_color)
+        };
+        self.file_tree_filter_buffer.set_text(
+            &mut self.font_system,
+            &filter_txt,
+            base_attrs.color(filter_col),
+            Shaping::Advanced,
+        );
+        self.file_tree_filter_buffer
+            .shape_until_scroll(&mut self.font_system);
+
+        // 3. Lista de carpetas y archivos con badges Git
+        self.file_tree_buffer
+            .set_size(&mut self.font_system, w - 12.0, list_h);
+        let visible_rows = (list_h / crate::file_tree::TREE_ROW_HEIGHT).ceil() as usize + 1;
+        let start = self.file_tree.scroll_offset.min(self.file_tree.entries.len());
+        let end = (start + visible_rows).min(self.file_tree.entries.len());
+        let active_path = self.active_file_path();
+
+        let mut spans_owned: Vec<(String, Color)> = Vec::new();
+        if self.file_tree.entries.is_empty() {
+            let msg = if self.file_tree.root_dir.is_none() {
+                "  Haz clic arriba para\n  abrir una carpeta."
+            } else {
+                "  (Sin coincidencias)"
+            };
+            spans_owned.push((msg.to_string(), dim_color));
+        } else {
+            for (row_i, entry) in self.file_tree.entries[start..end].iter().enumerate() {
+                let indent = "  ".repeat(entry.depth.min(6));
+                let icon = if entry.is_dir {
+                    if entry.is_expanded { "▾ " } else { "▸ " }
+                } else {
+                    "  "
+                };
+                let is_active = active_path.as_ref() == Some(&entry.path);
+                let row_col = if is_active {
+                    accent_color
+                } else if entry.is_dir {
+                    normal_color
+                } else {
+                    normal_color
+                };
+                let max_name = 22usize.saturating_sub(entry.depth * 2).max(8);
+                let disp_name: String = if entry.name.chars().count() > max_name {
+                    format!("{}…", entry.name.chars().take(max_name - 1).collect::<String>())
+                } else {
+                    entry.name.clone()
+                };
+                spans_owned.push((format!("{indent}{icon}{disp_name}"), row_col));
+                if let Some(hint) = &entry.rel_hint {
+                    let short_h: String = hint.chars().take(10).collect();
+                    spans_owned.push((format!(" · {short_h}"), dim_color));
+                }
+                match entry.git {
+                    crate::file_tree::GitBadge::Modified => {
+                        spans_owned.push(("  M".to_string(), Color::rgb(245, 180, 65)));
+                    }
+                    crate::file_tree::GitBadge::Untracked => {
+                        spans_owned.push(("  +".to_string(), Color::rgb(85, 220, 130)));
+                    }
+                    crate::file_tree::GitBadge::Clean => {}
+                }
+                if row_i + 1 < (end - start) {
+                    spans_owned.push(("\n".to_string(), normal_color));
+                }
+            }
+        }
+        let rich: Vec<(&str, Attrs)> = spans_owned
+            .iter()
+            .map(|(s, c)| (s.as_str(), base_attrs.color(*c)))
+            .collect();
+        self.file_tree_buffer
+            .set_rich_text(&mut self.font_system, rich, Shaping::Advanced);
+        self.file_tree_buffer
+            .shape_until_scroll(&mut self.font_system);
     }
 
     fn rebuild_status_buffer(&mut self) {
@@ -1070,7 +1311,8 @@ impl TextState {
     }
 
     fn code_viewport_width(&self) -> f32 {
-        (self.viewport_width - PADDING - GUTTER_WIDTH - SCROLLBAR_WIDTH - 8.0).max(80.0)
+        (self.viewport_width - self.tree_offset_x() - PADDING - GUTTER_WIDTH - SCROLLBAR_WIDTH - 8.0)
+            .max(80.0)
     }
 
     fn measure_char_width(font_system: &mut FontSystem, font_size: f32, line_height: f32) -> f32 {
@@ -1209,7 +1451,8 @@ impl TextState {
             doc.buffer.set_metrics(font_system, metrics);
             doc.buffer.set_size(
                 font_system,
-                viewport_width - PADDING * 2.0 - GUTTER_WIDTH,
+                (viewport_width - self.file_tree.effective_width() - PADDING * 2.0 - GUTTER_WIDTH)
+                    .max(40.0),
                 h,
             );
         }
@@ -1247,17 +1490,24 @@ impl TextState {
     }
 
     pub fn cycle_theme(&mut self) {
-        use crate::settings::ThemeName;
-        let idx = ThemeName::ALL
+        use crate::css_theme::CssPreset;
+        let presets = [
+            CssPreset::AmoxliGlass,
+            CssPreset::CyberNeon,
+            CssPreset::CatppuccinMocha,
+            CssPreset::TokyoNight,
+            CssPreset::MinimalLight,
+        ];
+        let idx = presets
             .iter()
-            .position(|t| *t == self.settings.theme)
+            .position(|p| *p == self.settings.css_preset)
             .unwrap_or(0);
-        let next = ThemeName::ALL[(idx + 1) % ThemeName::ALL.len()];
-        self.set_theme(next);
+        let next = presets[(idx + 1) % presets.len()];
+        self.set_css_preset(next);
     }
 
     pub fn background_color(&self) -> [f32; 3] {
-        self.settings.theme.background_color()
+        self.settings.css.editor.bg
     }
 
     // ---------------------------------------------------------------
@@ -1414,7 +1664,7 @@ impl TextState {
     }
 
     pub fn update_viewport_sizes(&mut self) {
-        let w = self.viewport_width - PADDING * 2.0 - GUTTER_WIDTH;
+        let w = (self.viewport_width - self.tree_offset_x() - PADDING * 2.0 - GUTTER_WIDTH).max(40.0);
         let term_h = if self.terminal.is_open { self.terminal.height } else { 0.0 };
         let h = (self.viewport_height - TOP_OFFSET - term_h).max(40.0);
         let active = self.active;
@@ -1423,6 +1673,9 @@ impl TextState {
         self.line_numbers_buffer
             .set_wrap(&mut self.font_system, Wrap::None);
         self.line_numbers_buffer.set_size(&mut self.font_system, ln_w, h);
+        if self.file_tree.is_open {
+            self.rebuild_file_tree_buffer();
+        }
         self.ensure_cursor_visible();
         self.dirty = true;
     }
@@ -1719,6 +1972,7 @@ impl TextState {
 
     pub fn open_menu(&mut self, menu: TopMenu) {
         self.active_menu = Some(menu);
+        self.menu_open_instant = std::time::Instant::now();
         self.menu_rows = self.build_menu_rows(menu);
         self.rebuild_menu_buffer();
         self.rebuild_toolbar_buffer();
@@ -1848,6 +2102,10 @@ impl TextState {
         spans.push((" Configuración ", base_attrs.color(if self.active_menu == Some(TopMenu::Configuracion) { active_color } else { normal_color })));
         spans.push((" ▶ Ejecutar ", base_attrs.color(Color::rgb(70, 215, 120))));
         spans.push((" >_ Terminal ", base_attrs.color(normal_color)));
+        spans.push((
+            " 📁 Archivos ",
+            base_attrs.color(if self.file_tree.is_open { active_color } else { normal_color }),
+        ));
 
         self.toolbar_buffer.set_rich_text(&mut self.font_system, spans, Shaping::Advanced);
         self.toolbar_buffer.shape_until_scroll(&mut self.font_system);
@@ -1904,7 +2162,8 @@ impl TextState {
             TopMenu::Archivo => {
                 let mut rows = vec![
                     MenuRow { label: " Nuevo".to_string(), shortcut: Some("Ctrl+N"), action: Some(MenuAction::New), is_checked: false },
-                    MenuRow { label: " Abrir...".to_string(), shortcut: Some("Ctrl+O"), action: Some(MenuAction::Open), is_checked: false },
+                    MenuRow { label: " Abrir archivo...".to_string(), shortcut: Some("Ctrl+O"), action: Some(MenuAction::Open), is_checked: false },
+                    MenuRow { label: " Abrir carpeta...".to_string(), shortcut: Some("Ctrl+Shift+O"), action: Some(MenuAction::OpenFolder), is_checked: false },
                     MenuRow { label: " Guardar".to_string(), shortcut: Some("Ctrl+S"), action: Some(MenuAction::Save), is_checked: false },
                     MenuRow { label: " Guardar como...".to_string(), shortcut: Some("Ctrl+Shift+S"), action: Some(MenuAction::SaveAs), is_checked: false },
                     MenuRow { label: " Guardar todo".to_string(), shortcut: None, action: Some(MenuAction::SaveAll), is_checked: false },
@@ -1960,10 +2219,11 @@ impl TextState {
                 MenuRow { label: " Ir a línea...".to_string(), shortcut: Some("Ctrl+G"), action: Some(MenuAction::GoToLine), is_checked: false },
             ],
             TopMenu::Ver => vec![
+                MenuRow { label: " Explorador de archivos".to_string(), shortcut: Some("Ctrl+E"), action: Some(MenuAction::ToggleExplorer), is_checked: self.file_tree.is_open },
+                MenuRow { label: " Alternar terminal".to_string(), shortcut: Some("Ctrl+J"), action: Some(MenuAction::ToggleTerminal), is_checked: self.terminal.is_open },
                 MenuRow { label: " Acercar zoom".to_string(), shortcut: Some("Ctrl++"), action: Some(MenuAction::ZoomIn), is_checked: false },
                 MenuRow { label: " Alejar zoom".to_string(), shortcut: Some("Ctrl+-"), action: Some(MenuAction::ZoomOut), is_checked: false },
                 MenuRow { label: " Restablecer zoom".to_string(), shortcut: Some("Ctrl+0"), action: Some(MenuAction::ZoomReset), is_checked: false },
-                MenuRow { label: " Alternar terminal".to_string(), shortcut: Some("Ctrl+J"), action: Some(MenuAction::ToggleTerminal), is_checked: self.terminal.is_open },
             ],
             TopMenu::Lenguaje => {
                 let current = self.active_language();
@@ -1982,23 +2242,45 @@ impl TextState {
                     })
                     .collect()
             }
-            TopMenu::Configuracion => vec![
-                MenuRow {
+            TopMenu::Configuracion => {
+                let mut rows = Vec::new();
+                for preset in crate::css_theme::CssPreset::ALL {
+                    let is_cur = self.settings.css_preset == preset;
+                    let prefix = if is_cur { " ✓ " } else { "   " };
+                    rows.push(MenuRow {
+                        label: format!("{prefix}{}", preset.label()),
+                        shortcut: None,
+                        action: Some(MenuAction::SelectCssPreset(preset)),
+                        is_checked: is_cur,
+                    });
+                }
+                rows.push(MenuRow {
+                    label: " 🎨 Editar diseño CSS (theme.css)".to_string(),
+                    shortcut: None,
+                    action: Some(MenuAction::EditCustomCss),
+                    is_checked: false,
+                });
+                rows.push(MenuRow {
+                    label: " ↻ Recargar theme.css".to_string(),
+                    shortcut: None,
+                    action: Some(MenuAction::ReloadCustomCss),
+                    is_checked: false,
+                });
+                rows.push(MenuRow {
                     label: if self.settings.rgb_gamer_mode {
-                        " 🎮 Modo RGB Gamer [ACTIVADO]".to_string()
+                        " 🎮 Modo RGB Gamer [ON]".to_string()
                     } else {
-                        " 🎮 Modo RGB Gamer [DESACTIVADO]".to_string()
+                        " 🎮 Modo RGB Gamer [OFF]".to_string()
                     },
                     shortcut: Some("F8"),
                     action: Some(MenuAction::ToggleRgbGamer),
                     is_checked: self.settings.rgb_gamer_mode,
-                },
-                MenuRow { label: " Panel de personalización...".to_string(), shortcut: None, action: Some(MenuAction::OpenPanel), is_checked: false },
-                MenuRow { label: " Cambiar fondo (video/imagen)...".to_string(), shortcut: None, action: Some(MenuAction::ChooseBackground), is_checked: false },
-                MenuRow { label: " Quitar fondo".to_string(), shortcut: None, action: Some(MenuAction::ClearBackground), is_checked: false },
-                MenuRow { label: " Restablecer colores del tema".to_string(), shortcut: None, action: Some(MenuAction::ResetColors), is_checked: false },
-                MenuRow { label: " Guardar tema como preset...".to_string(), shortcut: None, action: Some(MenuAction::SavePresetPrompt), is_checked: false },
-            ],
+                });
+                rows.push(MenuRow { label: " Panel avanzado de ajustes...".to_string(), shortcut: Some("Ctrl+,"), action: Some(MenuAction::OpenPanel), is_checked: false });
+                rows.push(MenuRow { label: " Cambiar fondo (video/imagen)...".to_string(), shortcut: Some("Ctrl+B"), action: Some(MenuAction::ChooseBackground), is_checked: false });
+                rows.push(MenuRow { label: " Quitar fondo".to_string(), shortcut: None, action: Some(MenuAction::ClearBackground), is_checked: false });
+                rows
+            }
         }
     }
 
@@ -2600,7 +2882,7 @@ impl TextState {
             swatch: None,
         };
 
-        let mut rows = vec![header("TEMA")];
+        let mut rows = vec![header("TEMAS CLÁSICOS")];
         for theme in ThemeName::ALL {
             let mark = if theme == self.settings.theme { "> " } else { "  " };
             rows.push(item(
@@ -2646,6 +2928,17 @@ impl TextState {
         });
         let mark_op_pct = (self.settings.marker_opacity * 100.0).round() as u32;
         rows.push(item(&format!("Opacidad marcador: {mark_op_pct}%"), PanelAction::CycleMarkerOpacity));
+
+        rows.push(header("TEMAS Y DISEÑO CSS (1 CLIC)"));
+        for preset in crate::css_theme::CssPreset::ALL {
+            let mark = if preset == self.settings.css_preset { "✓ " } else { "  " };
+            rows.push(item(
+                &format!("{mark}{}", preset.label()),
+                PanelAction::SelectCssPreset(preset),
+            ));
+        }
+        rows.push(item("🎨 Abrir y editar theme.css", PanelAction::EditCustomCss));
+        rows.push(item("↻ Recargar theme.css", PanelAction::ReloadCustomCss));
 
         rows.push(header("MENÚS DESPLEGABLES"));
         let menu_color = self.settings.color_for(Some("menu_bg"));
@@ -2870,7 +3163,7 @@ impl TextState {
         if y + line_h > self.editor_bottom() {
             return None;
         }
-        let x = PADDING + GUTTER_WIDTH;
+        let x = self.tree_offset_x() + PADDING + GUTTER_WIDTH;
         let w = (self.viewport_width - x - SCROLLBAR_WIDTH).max(0.0);
         Some((x, y, w, line_h))
     }
@@ -2922,7 +3215,8 @@ impl TextState {
     }
 
     pub fn gutter_hit_test(&self, x: f32, y: f32) -> Option<usize> {
-        if !(0.0..=(PADDING + GUTTER_WIDTH)).contains(&x)
+        let tx = self.tree_offset_x();
+        if !(tx..=(tx + PADDING + GUTTER_WIDTH)).contains(&x)
             || y < TOP_OFFSET + PADDING
             || y >= self.editor_bottom()
         {
@@ -3244,7 +3538,7 @@ impl TextState {
     pub fn x_for_line_col(&self, line: usize, col: usize) -> f32 {
         let doc = &self.documents[self.active];
         let char_width = self.char_width();
-        let base_x = PADDING + GUTTER_WIDTH - doc.scroll_x;
+        let base_x = self.tree_offset_x() + PADDING + GUTTER_WIDTH - doc.scroll_x;
         if line >= doc.scroll_offset {
             let line_in_view = line - doc.scroll_offset;
             if let Some(line_str) = doc.lines.get(line) {
@@ -3305,7 +3599,7 @@ impl TextState {
             return false;
         }
         let (x, y, _w, h) = self.cursor_rect();
-        x >= PADDING + GUTTER_WIDTH - 2.0
+        x >= self.tree_offset_x() + PADDING + GUTTER_WIDTH - 2.0
             && x <= self.viewport_width - SCROLLBAR_WIDTH
             && y >= TOP_OFFSET
             && y + h <= self.editor_bottom()
@@ -3402,7 +3696,7 @@ impl TextState {
         let line_h = self.eff_line_height();
         let char_w = self.char_width();
         let max_y = self.editor_bottom();
-        let min_x = PADDING + GUTTER_WIDTH;
+        let min_x = self.tree_offset_x() + PADDING + GUTTER_WIDTH;
         let max_x = self.viewport_width - SCROLLBAR_WIDTH;
         let mut out = Vec::with_capacity(2);
         for (li, ci) in [(src_line, src_col), (m_line, m_col)] {
@@ -3427,8 +3721,7 @@ impl TextState {
         if self.settings.is_rgb_active(crate::settings::RgbElement::Cursor) {
             crate::color::chroma_rgb_f32(self.anim_time, 24.0)
         } else {
-            let [r, g, b] = self.settings.theme.default_text_color();
-            [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0]
+            self.settings.css.cursor.bg
         }
     }
 
@@ -4019,7 +4312,8 @@ impl TextState {
     /// herramientas, pestañas, panel abierto o selector abierto)?
     pub fn is_in_text_area(&self, x: f32, y: f32) -> bool {
         let max_y = self.editor_bottom();
-        y >= TOP_OFFSET
+        x >= self.tree_offset_x()
+            && y >= TOP_OFFSET
             && y < max_y
             && !self.panel_contains(x, y)
             && !self.picker_contains(x, y)
@@ -4037,7 +4331,7 @@ impl TextState {
         let line_in_view = (rel_y / self.eff_line_height()) as usize;
         let line = (doc.scroll_offset + line_in_view).min(doc.lines.len().saturating_sub(1));
 
-        let rel_x = (x - PADDING - GUTTER_WIDTH + doc.scroll_x).max(0.0);
+        let rel_x = (x - self.tree_offset_x() - PADDING - GUTTER_WIDTH + doc.scroll_x).max(0.0);
         let line_len = doc.lines.get(line).map(|l| l.chars().count()).unwrap_or(0);
 
         let mut clicked_col: Option<usize> = None;
@@ -4309,7 +4603,7 @@ impl TextState {
             if col_start == col_end || raw_w == 0.0 {
                 raw_w = char_width * 0.4;
             }
-            let min_x = PADDING + GUTTER_WIDTH;
+            let min_x = self.tree_offset_x() + PADDING + GUTTER_WIDTH;
             let max_x = (self.viewport_width - SCROLLBAR_WIDTH).max(min_x);
             let clipped_start = x_start.clamp(min_x, max_x);
             let clipped_end = (x_start + raw_w).clamp(min_x, max_x);
@@ -4866,34 +5160,35 @@ impl TextState {
             self.rebuild_terminal_buffer();
         }
 
-        let [dr, dg, db] = self.settings.theme.default_text_color();
+        let [dr, dg, db] = self.settings.css.editor.fg;
+        let tree_x = self.tree_offset_x();
         let editor_bottom_i32 = self.editor_bottom() as i32;
         let code_right_i32 = (self.viewport_width - SCROLLBAR_WIDTH - 2.0)
-            .max(PADDING + GUTTER_WIDTH) as i32;
+            .max(tree_x + PADDING + GUTTER_WIDTH) as i32;
         let scroll_x = self.documents[self.active].scroll_x;
 
         let mut overlay_areas = Vec::new();
         let mut base_areas = vec![
             TextArea {
                 buffer: &self.line_numbers_buffer,
-                left: 4.0,
+                left: tree_x + 4.0,
                 top: TOP_OFFSET + PADDING,
                 scale: 1.0,
                 bounds: TextBounds {
-                    left: 0,
+                    left: tree_x as i32,
                     top: TOP_OFFSET as i32,
-                    right: (PADDING + GUTTER_WIDTH - 8.0) as i32,
+                    right: (tree_x + PADDING + GUTTER_WIDTH - 8.0) as i32,
                     bottom: editor_bottom_i32,
                 },
                 default_color: Color::rgb(110, 114, 128),
             },
             TextArea {
                 buffer: &self.documents[self.active].buffer,
-                left: PADDING + GUTTER_WIDTH - scroll_x,
+                left: tree_x + PADDING + GUTTER_WIDTH - scroll_x,
                 top: TOP_OFFSET + PADDING,
                 scale: 1.0,
                 bounds: TextBounds {
-                    left: (PADDING + GUTTER_WIDTH - 2.0) as i32,
+                    left: (tree_x + PADDING + GUTTER_WIDTH - 2.0) as i32,
                     top: TOP_OFFSET as i32,
                     right: code_right_i32,
                     bottom: editor_bottom_i32,
@@ -4901,6 +5196,56 @@ impl TextState {
                 default_color: Color::rgb(dr, dg, db),
             },
         ];
+
+        if tree_x > 24.0 {
+            let right_bound = (tree_x - 6.0).max(0.0) as i32;
+            let slide_left = tree_x - crate::file_tree::TREE_WIDTH;
+            base_areas.push(TextArea {
+                buffer: &self.file_tree_header_buffer,
+                left: slide_left + 6.0,
+                top: TOP_OFFSET + 8.0,
+                scale: 1.0,
+                bounds: TextBounds {
+                    left: 0,
+                    top: TOP_OFFSET as i32,
+                    right: right_bound,
+                    bottom: (TOP_OFFSET + crate::file_tree::TREE_HEADER_HEIGHT) as i32,
+                },
+                default_color: Color::rgb(dr, dg, db),
+            });
+            base_areas.push(TextArea {
+                buffer: &self.file_tree_filter_buffer,
+                left: slide_left + 12.0,
+                top: TOP_OFFSET + crate::file_tree::TREE_HEADER_HEIGHT + 5.0,
+                scale: 1.0,
+                bounds: TextBounds {
+                    left: 0,
+                    top: (TOP_OFFSET + crate::file_tree::TREE_HEADER_HEIGHT) as i32,
+                    right: right_bound,
+                    bottom: (TOP_OFFSET
+                        + crate::file_tree::TREE_HEADER_HEIGHT
+                        + crate::file_tree::TREE_FILTER_HEIGHT) as i32,
+                },
+                default_color: Color::rgb(dr, dg, db),
+            });
+            let list_top = TOP_OFFSET
+                + crate::file_tree::TREE_HEADER_HEIGHT
+                + crate::file_tree::TREE_FILTER_HEIGHT
+                + 4.0;
+            base_areas.push(TextArea {
+                buffer: &self.file_tree_buffer,
+                left: slide_left + 6.0,
+                top: list_top,
+                scale: 1.0,
+                bounds: TextBounds {
+                    left: 0,
+                    top: list_top as i32,
+                    right: right_bound,
+                    bottom: (editor_bottom_i32 - 4).max(list_top as i32),
+                },
+                default_color: Color::rgb(dr, dg, db),
+            });
+        }
 
         // Autocompletado en overlay_areas para que se dibuje ENCIMA de su tarjeta oscura.
         if self.completion_visible {
@@ -4968,7 +5313,7 @@ impl TextState {
         let [tr, tg, tb] = self.settings.color_for(Some("topbar_text"));
 
         // Indicador de estado compacto (Ln, Col · Zoom) entre los botones y el badge de lenguaje.
-        let status_min_x = 710.0;
+        let status_min_x = 805.0;
         let status_max_x = bx - 14.0;
         if status_max_x - status_min_x >= 160.0 {
             let status_x = (status_max_x - 230.0).max(status_min_x);

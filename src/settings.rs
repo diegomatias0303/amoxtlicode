@@ -37,6 +37,7 @@ impl ThemeName {
     }
 
     /// Color de fondo sólido (Capa 0 / clear color) para este tema.
+    #[allow(dead_code)]
     pub fn background_color(&self) -> [f32; 3] {
         match self {
             ThemeName::OneDark => [0.043, 0.043, 0.059],
@@ -46,6 +47,7 @@ impl ThemeName {
     }
 
     /// Color de texto "normal" (sin resaltado especial) para este tema.
+    #[allow(dead_code)]
     pub fn default_text_color(&self) -> [u8; 3] {
         match self {
             ThemeName::OneDark | ThemeName::Monokai => [220, 220, 225],
@@ -166,6 +168,10 @@ impl RgbElement {
 pub struct Settings {
     pub background: Background,
     pub theme: ThemeName,
+    #[serde(default)]
+    pub css_preset: crate::css_theme::CssPreset,
+    #[serde(skip, default = "default_css_theme")]
+    pub css: crate::css_theme::CssTheme,
     pub custom_colors: HashMap<String, String>,
     pub font_family: String,
     #[serde(default)]
@@ -248,11 +254,19 @@ fn default_true() -> bool {
     true
 }
 
+fn default_css_theme() -> crate::css_theme::CssTheme {
+    crate::css_theme::CssTheme::from_preset(crate::css_theme::CssPreset::AmoxliGlass)
+}
+
 impl Default for Settings {
     fn default() -> Self {
+        let css_preset = crate::css_theme::CssPreset::AmoxliGlass;
+        let css = crate::css_theme::CssTheme::from_preset(css_preset);
         Self {
             background: Background::None,
             theme: ThemeName::OneDark,
+            css_preset,
+            css,
             custom_colors: HashMap::new(),
             font_family: "monospace".to_string(),
             rgb_gamer_mode: false,
@@ -343,7 +357,18 @@ impl Settings {
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
         settings.sanitize();
+        settings.css = crate::css_theme::CssTheme::from_preset(settings.css_preset);
         settings
+    }
+
+    pub fn set_css_preset(&mut self, preset: crate::css_theme::CssPreset) {
+        self.css_preset = preset;
+        self.css = crate::css_theme::CssTheme::from_preset(preset);
+        self.theme = if self.css.is_light {
+            ThemeName::Light
+        } else {
+            ThemeName::OneDark
+        };
     }
 
     pub fn save(&self) {
@@ -379,61 +404,46 @@ impl Settings {
                     }
                 }
             }
+            let f2u = |c: [f32; 3]| -> [u8; 3] {
+                [
+                    (c[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+                    (c[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+                    (c[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+                ]
+            };
             match name {
-                "topbar_accent" => return match self.theme {
-                    ThemeName::OneDark => [97, 175, 239],
-                    ThemeName::Monokai => [166, 226, 46],
-                    ThemeName::Light => [38, 115, 242],
-                },
-                "topbar_bg" => return match self.theme {
-                    ThemeName::OneDark => [18, 20, 27],
-                    ThemeName::Monokai => [30, 30, 28],
-                    ThemeName::Light => [230, 230, 235],
-                },
-                "topbar_text" => return match self.theme {
-                    ThemeName::Light => [40, 45, 55],
-                    _ => [215, 220, 230],
-                },
-                "terminal_bg" => return match self.theme {
-                    ThemeName::OneDark => [15, 15, 20],
-                    ThemeName::Monokai => [20, 20, 18],
-                    ThemeName::Light => [240, 240, 245],
-                },
-                "terminal_text" => return match self.theme {
-                    ThemeName::Light => [40, 45, 55],
-                    _ => [200, 200, 200],
-                },
-                "line_numbers" => return match self.theme {
-                    ThemeName::OneDark => [110, 114, 128],
-                    ThemeName::Monokai => [117, 113, 94],
-                    ThemeName::Light => [140, 145, 155],
-                },
-                "tab_active" => return match self.theme {
-                    ThemeName::OneDark => [36, 40, 54],
-                    ThemeName::Monokai => [46, 46, 44],
-                    ThemeName::Light => [250, 250, 255],
-                },
-                "line_marker" => return match self.theme {
-                    ThemeName::Light => [235, 60, 60],
-                    _ => [220, 50, 50],
-                },
-                "menu_bg" => return match self.theme {
-                    ThemeName::OneDark => [22, 24, 30],
-                    ThemeName::Monokai => [32, 33, 30],
-                    ThemeName::Light => [242, 244, 250],
-                },
-                "scrollbar" => return match self.theme {
-                    ThemeName::OneDark => [120, 140, 180],
-                    ThemeName::Monokai => [150, 150, 130],
-                    ThemeName::Light => [140, 150, 175],
-                },
+                "topbar_accent" => return f2u(self.css.accent),
+                "topbar_bg" => return f2u(self.css.topbar.bg),
+                "topbar_text" => return self.css.topbar.fg,
+                "terminal_bg" => return f2u(self.css.terminal.bg),
+                "terminal_text" => return self.css.editor.fg,
+                "line_numbers" => {
+                    return if self.css.is_light {
+                        [130, 138, 155]
+                    } else {
+                        [115, 124, 148]
+                    }
+                }
+                "tab_active" => return f2u(self.css.tab_active.bg),
+                "line_marker" => {
+                    return if self.css.is_light {
+                        [235, 60, 60]
+                    } else {
+                        [230, 65, 95]
+                    }
+                }
+                "menu_bg" => return f2u(self.css.menu.bg),
+                "scrollbar" => return f2u(self.css.scrollbar.bg),
                 _ => {}
+            }
+            if let Some(css_col) = self.css.syntax_color(name) {
+                return css_col;
             }
             if let Some(theme_color) = self.theme.palette_color(name) {
                 return theme_color;
             }
         }
-        self.theme.default_text_color()
+        self.css.editor.fg
     }
 
     pub fn topbar_accent_rgb(&self) -> [f32; 3] {
@@ -578,11 +588,7 @@ impl Settings {
     }
 
     pub fn tab_bar_bg_rgb(&self) -> [f32; 3] {
-        match self.theme {
-            ThemeName::OneDark => [0.08, 0.09, 0.12],
-            ThemeName::Monokai => [0.13, 0.13, 0.12],
-            ThemeName::Light => [0.86, 0.86, 0.88],
-        }
+        self.css.tabbar.bg
     }
 
     pub fn set_custom_color(&mut self, highlight: &str, color: [u8; 3]) {

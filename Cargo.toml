@@ -1,6 +1,6 @@
 [package]
 name = "amoxlicode"
-version = "1.0.1"
+version = "1.1.0"
 edition = "2021"
 description = "AmoxliCode - Editor de código e IDE ultraligero acelerado por GPU (Rust + WGPU)"
 

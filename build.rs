@@ -33,6 +33,9 @@ fn main() {
 
 fn try_compile_rc(tool: &str, rc_file: &PathBuf, res_file: &PathBuf) -> bool {
     let mut cmd = Command::new(tool);
+    if let Some(dir) = rc_file.parent() {
+        cmd.current_dir(dir);
+    }
     if tool == "llvm-rc" {
         cmd.arg("/FO").arg(res_file).arg(rc_file);
     } else {

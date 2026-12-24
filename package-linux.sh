@@ -8,7 +8,7 @@ echo "=== Empaquetando AmoxliCode para Linux ==="
 echo "[*] Compilando en modo Release..."
 cargo build --release
 
-TAG="${GITHUB_REF_NAME:-v1.0.1}"
+TAG="${GITHUB_REF_NAME:-v1.1.0}"
 RELEASE_DIR="AmoxliCode_${TAG}_Linux_Portable"
 ARCHIVE_NAME="AmoxliCode_${TAG}_Linux_x86_64.tar.gz"
 

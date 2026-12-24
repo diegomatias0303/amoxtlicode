@@ -267,7 +267,7 @@ Tree-Sitter y un panel de ejecucion runner integrado estilo NetBeans / Visual St
   [x] ETAPA 2: Pestanas adaptables multi-archivo + clic central + archivos recientes
   [x] ETAPA 3: Busqueda y Reemplazo Global (Find & Replace in Buffer / Ctrl+H)
   [x] ETAPA 4: Empaquetado v1.0.0 completo (icono oficial + DLLs FFmpeg + instalador)
-  [ ] ETAPA 5 (v1.1): Explorador de Archivos Lateral (Tree View) e indicadores Git
+  [x] ETAPA 5 (v1.1): Interfaz GPU redondeada (SDF), Motor de Temas/Animaciones CSS en vivo + Explorador de Archivos Lateral opcional (Ctrl+E) con filtro rápido e indicadores Git
   [ ] ETAPA 6 (v1.2): Depuracion Visual Basica (Breakpoints con DAP / GDB / LLDB)
 ```
 

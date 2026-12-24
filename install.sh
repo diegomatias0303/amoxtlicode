@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 set -e
 
-# Script de instalación para AmoxliCode v1.0.0 en sistemas Linux
+# Script de instalación para AmoxliCode v1.1.0 en sistemas Linux
 
-echo "=== Instalador de AmoxliCode v1.0.0 para Linux ==="
+echo "=== Instalador de AmoxliCode v1.1.0 para Linux ==="
 
 if [ "$(id -u)" -eq 0 ]; then
     BIN_DIR="/usr/local/bin"
@@ -58,6 +58,6 @@ if [ -f "$SCRIPT_DIR/amoxlicode.desktop" ]; then
 fi
 
 echo ""
-echo "=== ¡AmoxliCode v1.0.0 instalado con éxito! ==="
+echo "=== ¡AmoxliCode v1.1.0 instalado con éxito! ==="
 echo "Puedes ejecutarlo desde tu terminal escribiendo: amoxlicode"
 echo "O encontrarlo en tu menú de aplicaciones bajo 'AmoxliCode'."

@@ -1,6 +1,6 @@
 ﻿$ErrorActionPreference = "Stop"
 
-Write-Host "=== Empaquetando AmoxliCode v1.0.0 (Windows x64) ===" -ForegroundColor Cyan
+Write-Host "=== Empaquetando AmoxliCode v1.1.0 (Windows x64) ===" -ForegroundColor Cyan
 Write-Host "[1/5] Compilando AmoxliCode en modo Release..." -ForegroundColor Cyan
 cargo build --release
 
@@ -37,7 +37,8 @@ if ($ffmpegBinDir) {
     Write-Warning "No se encontraron las DLLs de FFmpeg en PATH/vcpkg. El paquete podría requerir FFmpeg en el equipo destino."
 }
 
-$releaseDir = "AmoxliCode_v1.0.0_Portable"
+$tag = if ($env:GITHUB_REF_NAME) { $env:GITHUB_REF_NAME } else { "v1.1.0" }
+$releaseDir = "AmoxliCode_${tag}_Portable"
 if (Test-Path $releaseDir) { Remove-Item -Recurse -Force $releaseDir }
 New-Item -ItemType Directory -Force -Path $releaseDir | Out-Null
 
@@ -57,7 +58,7 @@ if (Test-Path "assets") {
 }
 
 Write-Host "[5/5] Comprimiendo en formato ZIP..." -ForegroundColor Cyan
-$zipFile = "AmoxliCode_v1.0.0_Windows_x64.zip"
+$zipFile = "AmoxliCode_${tag}_Windows_x64.zip"
 if (Test-Path $zipFile) { Remove-Item -Force $zipFile }
 Compress-Archive -Path "$releaseDir\*" -DestinationPath $zipFile
 

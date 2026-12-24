@@ -1,8 +1,8 @@
 ﻿[Setup]
 ; Información básica del programa
 AppName=AmoxliCode
-AppVersion=1.0.0
-AppVerName=AmoxliCode 1.0.0
+AppVersion=1.1.0
+AppVerName=AmoxliCode 1.1.0
 AppPublisher=Diego
 AppPublisherURL=https://github.com/diegomatias0303/amoxtlicode
 DefaultDirName={autopf}\AmoxliCode
@@ -12,7 +12,7 @@ SetupIconFile=assets\icon.ico
 UninstallDisplayIcon={app}\amoxlicode.exe
 ; Carpeta donde se guardará el instalador generado
 OutputDir=Output
-OutputBaseFilename=Instalar_AmoxliCode_v1.0.0
+OutputBaseFilename=Instalar_AmoxliCode_v1.1.0
 Compression=lzma2/ultra64
 SolidCompression=yes
 WizardStyle=modern

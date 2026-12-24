@@ -8,7 +8,9 @@
 #![windows_subsystem = "windows"]
 mod audio;
 mod color;
+mod css_theme;
 mod editor;
+mod file_tree;
 mod gradient;
 mod lsp;
 mod settings;
@@ -472,6 +474,9 @@ impl RenderState {
     fn apply_panel_action(&mut self, action: editor::PanelAction) {
         match action {
             editor::PanelAction::SelectTheme(theme) => self.text_state.set_theme(theme),
+            editor::PanelAction::SelectCssPreset(preset) => self.text_state.set_css_preset(preset),
+            editor::PanelAction::EditCustomCss => self.edit_custom_css(),
+            editor::PanelAction::ReloadCustomCss => self.text_state.force_reload_css(),
             editor::PanelAction::ChooseBackground => self.choose_background(),
             editor::PanelAction::ClearBackground => self.clear_background(),
             editor::PanelAction::CycleEditorOpacity => {
@@ -586,6 +591,7 @@ impl RenderState {
             // Archivo
             editor::MenuAction::New => self.new_file(),
             editor::MenuAction::Open => self.open_file(),
+            editor::MenuAction::OpenFolder => self.open_folder(),
             editor::MenuAction::OpenRecent(idx) => {
                 if let Some(path) = self.text_state.settings.recent_files.get(idx).cloned() {
                     self.open_file_path(path);
@@ -720,6 +726,7 @@ impl RenderState {
             editor::MenuAction::ZoomOut => self.text_state.zoom(-0.1),
             editor::MenuAction::ZoomReset => self.text_state.zoom_reset(),
             editor::MenuAction::ToggleTerminal => self.text_state.toggle_terminal(),
+            editor::MenuAction::ToggleExplorer => self.text_state.toggle_file_tree(),
 
             // Lenguaje
             editor::MenuAction::SetLanguage(lang) => {
@@ -730,6 +737,9 @@ impl RenderState {
 
             // Configuración
             editor::MenuAction::SelectTheme(theme) => self.text_state.set_theme(theme),
+            editor::MenuAction::SelectCssPreset(preset) => self.text_state.set_css_preset(preset),
+            editor::MenuAction::EditCustomCss => self.edit_custom_css(),
+            editor::MenuAction::ReloadCustomCss => self.text_state.force_reload_css(),
             editor::MenuAction::ChooseBackground => self.choose_background(),
             editor::MenuAction::ClearBackground => self.clear_background(),
             editor::MenuAction::ResetColors => self.text_state.reset_custom_colors(),
@@ -887,8 +897,21 @@ impl RenderState {
                 }
                 self.text_state.settings.push_recent_file(path.clone());
                 self.text_state.settings.save();
+                let is_user_css = path == css_theme::CssTheme::user_css_path()
+                    || path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().eq_ignore_ascii_case("theme.css"))
+                        .unwrap_or(false);
                 self.text_state.set_active_file_path(path);
                 self.text_state.mark_saved();
+                if is_user_css {
+                    self.text_state.force_reload_css();
+                }
+                if self.text_state.file_tree.is_open {
+                    self.text_state.file_tree.refresh_git_only();
+                    self.text_state.file_tree.rebuild_entries();
+                    self.text_state.rebuild_file_tree_buffer();
+                }
                 self.update_window_title();
                 self.sync_active_doc_to_lsp();
                 true
@@ -941,8 +964,21 @@ impl RenderState {
                 }
                 self.text_state.settings.push_recent_file(path.clone());
                 self.text_state.settings.save();
+                let is_user_css = path == css_theme::CssTheme::user_css_path()
+                    || path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().eq_ignore_ascii_case("theme.css"))
+                        .unwrap_or(false);
                 self.text_state.set_active_file_path(path);
                 self.text_state.mark_saved();
+                if is_user_css {
+                    self.text_state.force_reload_css();
+                }
+                if self.text_state.file_tree.is_open {
+                    self.text_state.file_tree.refresh_git_only();
+                    self.text_state.file_tree.rebuild_entries();
+                    self.text_state.rebuild_file_tree_buffer();
+                }
                 self.update_window_title();
                 self.sync_active_doc_to_lsp();
                 true
@@ -1047,6 +1083,21 @@ impl RenderState {
         if let Some(path) = picked {
             self.open_file_path(path);
         }
+    }
+
+    fn open_folder(&mut self) {
+        if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+            self.text_state.open_folder_in_tree(dir);
+        }
+    }
+
+    fn edit_custom_css(&mut self) {
+        let css_path = css_theme::CssTheme::user_css_path();
+        if !css_path.exists() {
+            let _ = css_theme::CssTheme::write_template_from(self.text_state.settings.css_preset);
+        }
+        self.text_state.set_css_preset(css_theme::CssPreset::CustomCss);
+        self.open_file_path(css_path);
     }
 
     /// Actualiza el título de la ventana según la pestaña activa y su estado modificado.
@@ -1211,6 +1262,10 @@ impl RenderState {
 
         let t = self.start_time.elapsed().as_secs_f32();
         self.text_state.set_anim_time(t);
+        self.text_state.poll_css_hot_reload();
+        if self.text_state.file_tree.is_animating() {
+            self.text_state.update_viewport_sizes();
+        }
 
         // Parpadeo del cursor: medio segundo prendido, medio apagado.
         let blink_on = (self.start_time.elapsed().as_millis() / 500).is_multiple_of(2);
@@ -1263,15 +1318,17 @@ impl RenderState {
         //   C) Dock de terminal integrada (siempre encima del área de código, jamás cubierta por ella)
         let mut ui_rects: Vec<ui::Rect> = Vec::new();
         let (mx, my) = self.mouse_pos;
+        let css = self.text_state.settings.css.clone();
         let accent = if self.text_state.settings.is_rgb_active(settings::RgbElement::Topbar) {
             crate::color::chroma_rgb_f32(t, 0.0)
         } else {
-            self.text_state.settings.topbar_accent_rgb()
+            css.animated_accent(t)
         };
         let topbar_bg = self.text_state.settings.topbar_bg_rgb();
-        let topbar_alpha = self.text_state.settings.topbar_opacity;
+        let topbar_alpha = self.text_state.settings.topbar_opacity.min(css.topbar.opacity);
         let tab_bar_bg = self.text_state.settings.tab_bar_bg_rgb();
         let tab_active_bg = self.text_state.settings.tab_active_rgb();
+        let tree_w = self.text_state.tree_offset_x();
 
         let lighten = |c: [f32; 3], delta: f32| [
             (c[0] + delta).clamp(0.0, 1.0),
@@ -1279,64 +1336,147 @@ impl RenderState {
             (c[2] + delta).clamp(0.0, 1.0),
         ];
 
+        let style_rect = |x: f32, y: f32, w: f32, h: f32, st: &css_theme::BoxStyle, alpha_mul: f32, phase: f32| -> ui::Rect {
+            let bcol = css.animated_border_color(st, t, phase);
+            let mut r = ui::Rect::solid(x, y, w, h, st.bg, (st.opacity * alpha_mul).clamp(0.0, 1.0))
+                .with_radius(st.radius);
+            if let Some(bg2) = st.bg2 {
+                r = r.with_gradient(bg2, st.grad_angle);
+            }
+            if st.border_width > 0.01 {
+                r = r.with_border(st.border_width, bcol, st.border_alpha * alpha_mul);
+            }
+            if st.shadow_blur > 0.5 {
+                let scol = if st.anim != css_theme::AnimKind::None && st.shadow_color != [0.0, 0.0, 0.0] {
+                    bcol
+                } else {
+                    st.shadow_color
+                };
+                r = r.with_shadow(st.shadow_blur, scol, st.shadow_alpha * alpha_mul);
+            }
+            r
+        };
+
         // --- A. ÁREA DE EDITOR (recortada exactamente hasta editor_bottom) ---
         let editor_bottom = self.text_state.editor_bottom();
 
         // A1. Fondo con opacidad personalizable sobre el video/imagen de fondo
         if self.background.is_some() {
             let [bg_r, bg_g, bg_b] = self.text_state.background_color();
-            ui_rects.push(ui::Rect {
-                x: 0.0,
-                y: editor::TOP_OFFSET,
-                w: self.size.width as f32,
-                h: (editor_bottom - editor::TOP_OFFSET).max(0.0),
-                color: [bg_r, bg_g, bg_b],
-                alpha: self.text_state.settings.editor_opacity,
-            });
+            ui_rects.push(ui::Rect::solid(
+                0.0,
+                editor::TOP_OFFSET,
+                self.size.width as f32,
+                (editor_bottom - editor::TOP_OFFSET).max(0.0),
+                [bg_r, bg_g, bg_b],
+                self.text_state.settings.editor_opacity,
+            ));
         }
 
-        // A2. Resaltado sutil de la línea activa (cubre gutter + código) y separador vertical del gutter
-        let gutter_sep_color = match self.text_state.settings.theme {
-            settings::ThemeName::Light => [0.0, 0.0, 0.0],
-            _ => [1.0, 1.0, 1.0],
+        // A1b. Explorador de archivos lateral opcional (deslizable y estilizado por CSS)
+        if tree_w > 2.0 {
+            let tree_h = (editor_bottom - editor::TOP_OFFSET - 8.0).max(20.0);
+            let slide_x = tree_w - file_tree::TREE_WIDTH + 4.0;
+            ui_rects.push(style_rect(
+                slide_x,
+                editor::TOP_OFFSET + 4.0,
+                file_tree::TREE_WIDTH - 6.0,
+                tree_h,
+                &css.file_tree,
+                1.0,
+                0.2,
+            ));
+
+            // Cajita redondeada de filtro rápido
+            let filter_y = editor::TOP_OFFSET + file_tree::TREE_HEADER_HEIGHT + 2.0;
+            let filter_border = if self.text_state.file_tree.filter_focused {
+                accent
+            } else {
+                css.file_tree.border_color
+            };
+            ui_rects.push(
+                ui::Rect::solid(
+                    slide_x + 6.0,
+                    filter_y,
+                    file_tree::TREE_WIDTH - 18.0,
+                    file_tree::TREE_FILTER_HEIGHT - 4.0,
+                    lighten(css.file_tree.bg, if css.is_light { -0.04 } else { 0.04 }),
+                    0.92,
+                )
+                .with_radius(7.0)
+                .with_border(
+                    1.0,
+                    filter_border,
+                    if self.text_state.file_tree.filter_focused { 0.9 } else { 0.35 },
+                ),
+            );
+
+            // Hover / archivo activo en el explorador
+            let list_top = editor::TOP_OFFSET
+                + file_tree::TREE_HEADER_HEIGHT
+                + file_tree::TREE_FILTER_HEIGHT
+                + 4.0;
+            let active_path = self.text_state.active_file_path();
+            let vis_rows = ((editor_bottom - list_top) / file_tree::TREE_ROW_HEIGHT).floor() as usize;
+            let start_idx = self.text_state.file_tree.scroll_offset;
+            let end_idx = (start_idx + vis_rows).min(self.text_state.file_tree.entries.len());
+            for (vi, idx) in (start_idx..end_idx).enumerate() {
+                let ry = list_top + vi as f32 * file_tree::TREE_ROW_HEIGHT;
+                let is_hov = mx >= 0.0
+                    && mx <= tree_w
+                    && my >= ry
+                    && my < ry + file_tree::TREE_ROW_HEIGHT;
+                let is_act = active_path.as_ref() == Some(&self.text_state.file_tree.entries[idx].path);
+                if is_hov || is_act {
+                    let mut row_r = style_rect(
+                        slide_x + 5.0,
+                        ry,
+                        file_tree::TREE_WIDTH - 16.0,
+                        file_tree::TREE_ROW_HEIGHT - 1.0,
+                        &css.file_item_hover,
+                        if is_act { 0.95 } else { 0.78 },
+                        0.0,
+                    );
+                    if is_act {
+                        row_r = row_r.with_border(1.0, accent, 0.65);
+                    }
+                    ui_rects.push(row_r);
+                }
+            }
+        }
+
+        // A2. Resaltado sutil de la línea activa y separador vertical del gutter
+        let gutter_sep_color = if css.is_light {
+            [0.0, 0.0, 0.0]
+        } else {
+            [1.0, 1.0, 1.0]
         };
-        ui_rects.push(ui::Rect {
-            x: editor::PADDING + editor::GUTTER_WIDTH - 8.0,
-            y: editor::TOP_OFFSET,
-            w: 1.0,
-            h: (editor_bottom - editor::TOP_OFFSET).max(0.0),
-            color: gutter_sep_color,
-            alpha: 0.09,
-        });
+        ui_rects.push(ui::Rect::solid(
+            tree_w + editor::PADDING + editor::GUTTER_WIDTH - 8.0,
+            editor::TOP_OFFSET,
+            1.0,
+            (editor_bottom - editor::TOP_OFFSET).max(0.0),
+            gutter_sep_color,
+            0.08,
+        ));
         if let Some((lx, ly, lw, lh)) = self.text_state.active_line_rect() {
-            ui_rects.push(ui::Rect {
-                x: 0.0,
-                y: ly,
-                w: lx + lw,
-                h: lh,
-                color: gutter_sep_color,
-                alpha: 0.045,
-            });
+            ui_rects.push(ui::Rect::solid(
+                tree_w,
+                ly,
+                (lx + lw - tree_w).max(0.0),
+                lh,
+                gutter_sep_color,
+                0.045,
+            ));
         }
 
-        // A2b. Resaltado de delimitadores coincidentes (), [], {}
+        // A2b. Resaltado redondeado de delimitadores coincidentes (), [], {}
         for (bx, by, bw, bh) in self.text_state.matching_bracket_rects() {
-            ui_rects.push(ui::Rect {
-                x: bx - 1.0,
-                y: by,
-                w: bw + 2.0,
-                h: bh,
-                color: accent,
-                alpha: 0.24,
-            });
-            ui_rects.push(ui::Rect {
-                x: bx - 1.0,
-                y: by + bh - 2.0,
-                w: bw + 2.0,
-                h: 2.0,
-                color: accent,
-                alpha: 0.85,
-            });
+            ui_rects.push(
+                ui::Rect::solid(bx - 1.0, by, bw + 2.0, bh, accent, 0.22)
+                    .with_radius(4.0)
+                    .with_border(1.0, accent, 0.75),
+            );
         }
 
         // A3. Marcadores de línea estilo Dev-C++ y marcador temporal de búsqueda
@@ -1350,7 +1490,7 @@ impl RenderState {
         let marker_alpha = self.text_state.settings.marker_opacity;
         let line_h = self.text_state.line_height();
         let code_area_w = (self.size.width as f32
-            - (editor::PADDING + editor::GUTTER_WIDTH)
+            - (tree_w + editor::PADDING + editor::GUTTER_WIDTH)
             - editor::SCROLLBAR_WIDTH)
             .max(0.0);
 
@@ -1360,30 +1500,33 @@ impl RenderState {
             } else {
                 default_marker_color
             };
-            ui_rects.push(ui::Rect {
-                x: editor::PADDING + editor::GUTTER_WIDTH,
-                y: line_y,
-                w: code_area_w,
-                h: line_h,
-                color: marker_color,
-                alpha: marker_alpha,
-            });
-            ui_rects.push(ui::Rect {
-                x: 0.0,
-                y: line_y,
-                w: editor::PADDING + editor::GUTTER_WIDTH,
-                h: line_h,
-                color: marker_color,
-                alpha: (marker_alpha * 1.5).min(0.65),
-            });
-            ui_rects.push(ui::Rect {
-                x: 8.0,
-                y: line_y + (line_h - 10.0) / 2.0,
-                w: 6.0,
-                h: 10.0,
-                color: marker_color,
-                alpha: 1.0,
-            });
+            ui_rects.push(ui::Rect::solid(
+                tree_w + editor::PADDING + editor::GUTTER_WIDTH,
+                line_y,
+                code_area_w,
+                line_h,
+                marker_color,
+                marker_alpha,
+            ));
+            ui_rects.push(ui::Rect::solid(
+                tree_w,
+                line_y,
+                editor::PADDING + editor::GUTTER_WIDTH,
+                line_h,
+                marker_color,
+                (marker_alpha * 1.5).min(0.65),
+            ));
+            ui_rects.push(
+                ui::Rect::solid(
+                    tree_w + 8.0,
+                    line_y + (line_h - 10.0) / 2.0,
+                    6.0,
+                    10.0,
+                    marker_color,
+                    1.0,
+                )
+                .with_radius(3.0),
+            );
         }
 
         if let Some((line_y, alpha_multiplier)) = self.text_state.visible_search_marker() {
@@ -1392,50 +1535,42 @@ impl RenderState {
             } else {
                 default_marker_color
             };
-            ui_rects.push(ui::Rect {
-                x: editor::PADDING + editor::GUTTER_WIDTH,
-                y: line_y,
-                w: code_area_w,
-                h: line_h,
-                color: marker_color,
-                alpha: marker_alpha * alpha_multiplier * 0.8,
-            });
-            ui_rects.push(ui::Rect {
-                x: 0.0,
-                y: line_y,
-                w: editor::PADDING + editor::GUTTER_WIDTH,
-                h: line_h,
-                color: marker_color,
-                alpha: (marker_alpha * 1.5).min(0.65) * alpha_multiplier,
-            });
+            ui_rects.push(ui::Rect::solid(
+                tree_w + editor::PADDING + editor::GUTTER_WIDTH,
+                line_y,
+                code_area_w,
+                line_h,
+                marker_color,
+                marker_alpha * alpha_multiplier * 0.8,
+            ));
+            ui_rects.push(ui::Rect::solid(
+                tree_w,
+                line_y,
+                editor::PADDING + editor::GUTTER_WIDTH,
+                line_h,
+                marker_color,
+                (marker_alpha * 1.5).min(0.65) * alpha_multiplier,
+            ));
         }
 
-        // A4. Selección de texto
+        // A4. Selección de texto (suavemente redondeada)
         for (sx, sy, sw, sh) in self.text_state.selection_rects() {
-            ui_rects.push(ui::Rect {
-                x: sx,
-                y: sy,
-                w: sw,
-                h: sh,
-                color: [0.25, 0.45, 0.85],
-                alpha: 0.35,
-            });
+            ui_rects.push(
+                ui::Rect::solid(sx, sy, sw, sh, css.selection_color, css.selection_alpha)
+                    .with_radius(3.0),
+            );
         }
 
         // A5. Cursor del editor
         if self.text_state.cursor_visible() {
             let (cx, cy, cw, ch) = self.text_state.cursor_rect();
-            ui_rects.push(ui::Rect {
-                x: cx,
-                y: cy,
-                w: cw,
-                h: ch,
-                color: self.text_state.cursor_color(),
-                alpha: 1.0,
-            });
+            ui_rects.push(
+                ui::Rect::solid(cx, cy, cw.max(2.0), ch, self.text_state.cursor_color(), 1.0)
+                    .with_radius(css.cursor.radius),
+            );
         }
 
-        // A6. Scrollbar en el borde derecho (personalizable en color y opacidad + soporte RGB)
+        // A6. Scrollbar tipo cápsula redondeada
         let (sb_x, sb_y, sb_w, sb_h) = self.text_state.scrollbar_rect();
         let (th_x, th_y, th_w, th_h) = self.text_state.scrollbar_thumb_rect();
         let sb_color = if self.text_state.settings.is_rgb_active(settings::RgbElement::Scrollbar) {
@@ -1445,122 +1580,94 @@ impl RenderState {
         };
         let sb_alpha = self.text_state.settings.scrollbar_opacity;
 
-        ui_rects.push(ui::Rect {
-            x: sb_x,
-            y: sb_y,
-            w: sb_w,
-            h: sb_h,
-            color: [0.08, 0.09, 0.12],
-            alpha: (sb_alpha * 0.4).min(0.5),
-        });
-        ui_rects.push(ui::Rect {
-            x: th_x,
-            y: th_y,
-            w: th_w,
-            h: th_h,
-            color: sb_color,
-            alpha: sb_alpha,
-        });
+        ui_rects.push(ui::Rect::solid(
+            sb_x,
+            sb_y,
+            sb_w,
+            sb_h,
+            if css.is_light { [0.85, 0.87, 0.92] } else { [0.06, 0.07, 0.10] },
+            (sb_alpha * 0.35).min(0.45),
+        ));
+        ui_rects.push(
+            ui::Rect::solid(th_x + 2.0, th_y + 2.0, (th_w - 4.0).max(4.0), (th_h - 4.0).max(12.0), sb_color, sb_alpha)
+                .with_radius(css.scrollbar.radius.max(5.0)),
+        );
 
-        // --- B. BARRA SUPERIOR Y BARRA DE PESTAÑAS ---
+        // --- B. BARRA SUPERIOR Y BARRA DE PESTAÑAS MODERNAS ---
         let (tx, ty, tw, th) = self.text_state.toolbar_rect();
-        ui_rects.push(ui::Rect { x: tx, y: ty, w: tw, h: th, color: topbar_bg, alpha: topbar_alpha });
+        let mut tb_rect = ui::Rect::solid(tx, ty, tw, th, topbar_bg, topbar_alpha);
+        if let Some(bg2) = css.topbar.bg2 {
+            tb_rect = tb_rect.with_gradient(bg2, css.topbar.grad_angle);
+        }
+        ui_rects.push(tb_rect);
 
-        for (_, menu_opt, _action_opt, x1, x2) in editor::TOOLBAR_ITEMS {
-            let is_open = menu_opt.is_some() && self.text_state.active_menu() == menu_opt;
+        for (_, menu_opt, action_opt, x1, x2) in editor::TOOLBAR_ITEMS {
+            let is_open = (menu_opt.is_some() && self.text_state.active_menu() == menu_opt)
+                || (action_opt == Some(editor::MenuAction::ToggleExplorer)
+                    && self.text_state.file_tree.is_open)
+                || (action_opt == Some(editor::MenuAction::ToggleTerminal)
+                    && self.text_state.terminal.is_open);
             let is_hovered = mx >= x1 && mx < x2 && (0.0..=editor::TOOLBAR_HEIGHT).contains(&my);
-            if is_open {
-                ui_rects.push(ui::Rect {
-                    x: x1,
-                    y: 3.0,
-                    w: x2 - x1,
-                    h: editor::TOOLBAR_HEIGHT - 6.0,
-                    color: lighten(topbar_bg, 0.12),
-                    alpha: topbar_alpha,
-                });
-                ui_rects.push(ui::Rect {
-                    x: x1 + 4.0,
-                    y: editor::TOOLBAR_HEIGHT - 3.5,
-                    w: x2 - x1 - 8.0,
-                    h: 2.0,
-                    color: accent,
-                    alpha: topbar_alpha,
-                });
-            } else if is_hovered {
-                ui_rects.push(ui::Rect {
-                    x: x1,
-                    y: 3.0,
-                    w: x2 - x1,
-                    h: editor::TOOLBAR_HEIGHT - 6.0,
-                    color: lighten(topbar_bg, 0.08),
-                    alpha: topbar_alpha,
-                });
+            if is_open || is_hovered {
+                let mut pill = style_rect(
+                    x1 + 2.0,
+                    3.0,
+                    (x2 - x1 - 4.0).max(8.0),
+                    editor::TOOLBAR_HEIGHT - 6.0,
+                    &css.topbar_hover,
+                    if is_open { 1.0 } else { 0.82 },
+                    0.0,
+                );
+                if is_open {
+                    pill = pill.with_border(1.0, accent, 0.70);
+                }
+                ui_rects.push(pill);
             }
         }
 
-        // Insignia interactiva del lenguaje activo (chip moderno)
+        // Insignia interactiva del lenguaje activo (chip moderno redondeado)
         let (bx, by, bw, bh, lx, ly, lw, lh) = self.text_state.lang_badge_geometry();
         let badge_hover = mx >= bx && mx < bx + bw && (0.0..=editor::TOOLBAR_HEIGHT).contains(&my);
-        ui_rects.push(ui::Rect {
-            x: bx - 1.0,
-            y: by - 1.0,
-            w: bw + 2.0,
-            h: bh + 2.0,
-            color: if badge_hover { accent } else { [0.22, 0.25, 0.33] },
-            alpha: if badge_hover { 0.95 } else { 0.6 },
-        });
-        ui_rects.push(ui::Rect {
-            x: bx,
-            y: by,
-            w: bw,
-            h: bh,
-            color: if badge_hover { lighten(topbar_bg, 0.12) } else { lighten(topbar_bg, 0.05) },
-            alpha: topbar_alpha,
-        });
-        ui_rects.push(ui::Rect {
-            x: lx - 2.0,
-            y: ly - 2.0,
-            w: lw + 4.0,
-            h: lh + 4.0,
-            color: accent,
-            alpha: 0.25 * topbar_alpha,
-        });
-        ui_rects.push(ui::Rect {
-            x: lx,
-            y: ly,
-            w: lw,
-            h: lh,
-            color: accent,
-            alpha: 1.0,
-        });
+        let mut badge_r = style_rect(bx, by, bw, bh, &css.lang_badge, topbar_alpha, 0.15);
+        if badge_hover {
+            badge_r = badge_r
+                .with_border(1.3, accent, 0.95)
+                .with_shadow(10.0, accent, 0.28);
+        }
+        ui_rects.push(badge_r);
+        ui_rects.push(
+            ui::Rect::solid(lx, ly, lw, lh, accent, 1.0)
+                .with_radius(lw * 0.5)
+                .with_shadow(6.0, accent, 0.55),
+        );
 
-        // Botón de engranaje (⚙)
+        // Botón de engranaje (⚙) redondeado
         let (gx, gy, gw, gh) = self.text_state.gear_rect();
         let gear_hover = self.text_state.gear_hit(mx, my);
         if gear_hover || self.text_state.panel_open() {
-            ui_rects.push(ui::Rect {
-                x: gx,
-                y: gy,
-                w: gw,
-                h: gh,
-                color: if self.text_state.panel_open() { lighten(topbar_bg, 0.15) } else { lighten(topbar_bg, 0.08) },
-                alpha: 0.9 * topbar_alpha,
-            });
+            ui_rects.push(
+                style_rect(gx, gy, gw, gh, &css.topbar_hover, 0.95, 0.0)
+                    .with_border(
+                        if self.text_state.panel_open() { 1.0 } else { 0.0 },
+                        accent,
+                        0.7,
+                    ),
+            );
         }
 
-        // Línea divisoria 1: entre barra de menú y barra de pestañas
-        ui_rects.push(ui::Rect {
-            x: 0.0,
-            y: editor::TOOLBAR_HEIGHT - 1.0,
-            w: self.size.width as f32,
-            h: 1.0,
-            color: [0.16, 0.18, 0.23],
-            alpha: 0.95,
-        });
+        // Línea divisoria sutil bajo la barra superior
+        ui_rects.push(ui::Rect::solid(
+            0.0,
+            editor::TOOLBAR_HEIGHT - 1.0,
+            self.size.width as f32,
+            1.0,
+            accent,
+            0.18 * topbar_alpha,
+        ));
 
-        // Barra de pestañas
+        // Barra de pestañas tipo píldoras modernas
         let (bx, by, bw, bh) = self.text_state.tab_bar_rect();
-        ui_rects.push(ui::Rect { x: bx, y: by, w: bw, h: bh, color: tab_bar_bg, alpha: topbar_alpha });
+        ui_rects.push(ui::Rect::solid(bx, by, bw, bh, tab_bar_bg, topbar_alpha));
 
         for i in 0..self.text_state.tab_count() {
             let (tx, ty, tw, th) = self.text_state.tab_rect(i);
@@ -1571,92 +1678,79 @@ impl RenderState {
             let is_hovered = !is_active && mx >= tx && mx <= tx + tw && my >= ty && my <= ty + th;
 
             if is_active {
-                ui_rects.push(ui::Rect {
-                    x: tx,
-                    y: ty,
-                    w: tw,
-                    h: th,
-                    color: tab_active_bg,
-                    alpha: topbar_alpha,
-                });
-                ui_rects.push(ui::Rect {
-                    x: tx,
-                    y: ty,
-                    w: tw,
-                    h: 2.5,
-                    color: accent,
-                    alpha: topbar_alpha,
-                });
-                ui_rects.push(ui::Rect {
-                    x: tx + tw - 1.0,
-                    y: ty,
-                    w: 1.0,
-                    h: th,
-                    color: [0.22, 0.25, 0.32],
-                    alpha: 0.7,
-                });
+                let mut act_tab = style_rect(
+                    tx + 1.0,
+                    ty + 1.0,
+                    (tw - 3.0).max(10.0),
+                    th - 2.0,
+                    &css.tab_active,
+                    topbar_alpha,
+                    0.05,
+                );
+                act_tab.color = tab_active_bg;
+                ui_rects.push(act_tab);
+                // Indicador luminoso superior tipo píldora
+                ui_rects.push(
+                    ui::Rect::solid(tx + 10.0, ty + 1.5, (tw - 22.0).max(8.0), 2.2, accent, topbar_alpha)
+                        .with_radius(1.1),
+                );
             } else {
                 let bg_color = if is_hovered {
-                    lighten(tab_bar_bg, 0.06)
+                    lighten(css.tab.bg, if css.is_light { -0.04 } else { 0.05 })
                 } else {
-                    tab_bar_bg
+                    css.tab.bg
                 };
-                ui_rects.push(ui::Rect {
-                    x: tx,
-                    y: ty,
-                    w: tw,
-                    h: th,
-                    color: bg_color,
-                    alpha: 0.9 * topbar_alpha,
-                });
-                ui_rects.push(ui::Rect {
-                    x: tx + tw - 1.0,
-                    y: ty + 4.0,
-                    w: 1.0,
-                    h: th - 8.0,
-                    color: [0.18, 0.20, 0.25],
-                    alpha: 0.6,
-                });
+                ui_rects.push(
+                    ui::Rect::solid(
+                        tx + 1.0,
+                        ty + 2.0,
+                        (tw - 3.0).max(10.0),
+                        th - 4.0,
+                        bg_color,
+                        (if is_hovered { 0.95 } else { 0.72 }) * topbar_alpha,
+                    )
+                    .with_radius(css.tab.radius),
+                );
             }
 
             if let Some(close_idx) = self.text_state.tab_close_hit_test(mx, my) {
                 if close_idx == i {
-                    let close_x = tx + tw - 22.0;
-                    ui_rects.push(ui::Rect {
-                        x: close_x,
-                        y: ty + 3.0,
-                        w: 18.0,
-                        h: th - 6.0,
-                        color: [0.72, 0.24, 0.27],
-                        alpha: 0.85,
-                    });
+                    let close_x = tx + tw - 23.0;
+                    ui_rects.push(
+                        ui::Rect::solid(close_x, ty + 4.0, 18.0, th - 8.0, [0.85, 0.24, 0.34], 0.88)
+                            .with_radius(5.0),
+                    );
                 }
             }
         }
 
-        // Botón '+' (Nueva pestaña rápida)
+        // Botón '+' (Nueva pestaña rápida) redondeado
         let (ax, ay, aw, ah) = self.text_state.add_tab_rect();
         let add_hover = self.text_state.add_tab_hit_test(mx, my);
-        ui_rects.push(ui::Rect {
-            x: ax,
-            y: ay,
-            w: aw,
-            h: ah,
-            color: if add_hover { lighten(tab_bar_bg, 0.15) } else { lighten(tab_bar_bg, 0.05) },
-            alpha: (if add_hover { 1.0 } else { 0.75 }) * topbar_alpha,
-        });
+        ui_rects.push(
+            ui::Rect::solid(
+                ax,
+                ay + 1.0,
+                aw,
+                ah - 2.0,
+                if add_hover { lighten(tab_bar_bg, 0.14) } else { lighten(tab_bar_bg, 0.05) },
+                (if add_hover { 1.0 } else { 0.75 }) * topbar_alpha,
+            )
+            .with_radius(6.0)
+            .with_border(if add_hover { 1.0 } else { 0.0 }, accent, 0.65),
+        );
 
         // Línea divisoria 2: entre pestañas y editor de código
-        ui_rects.push(ui::Rect {
-            x: 0.0,
-            y: editor::TOOLBAR_HEIGHT + editor::TAB_HEIGHT - 1.0,
-            w: self.size.width as f32,
-            h: 1.0,
-            color: [0.15, 0.17, 0.22],
-            alpha: 0.95 * topbar_alpha,
-        });
+        ui_rects.push(ui::Rect::solid(
+            0.0,
+            editor::TOOLBAR_HEIGHT + editor::TAB_HEIGHT - 1.0,
+            self.size.width as f32,
+            1.0,
+            accent,
+            0.16 * topbar_alpha,
+        ));
 
-        // --- C. DOCK DE TERMINAL INTEGRADA (dibujada al final de ui_rects para quedar encima del editor) ---
+        // --- C. DOCK DE TERMINAL INTEGRADA (con botones redondeados modernos) ---
         if self.text_state.terminal.is_open {
             let (tx, ty, tw, th) = self.text_state.terminal_rect();
             let term_op = self.text_state.settings.terminal_opacity;
@@ -1669,28 +1763,27 @@ impl RenderState {
                 topbar_bg_u8[2] as f32 / 255.0,
             ];
 
-            // Fondo general del dock
-            ui_rects.push(ui::Rect { x: tx, y: ty, w: tw, h: th, color: bg_f32, alpha: term_op });
+            ui_rects.push(ui::Rect::solid(tx, ty, tw, th, bg_f32, term_op));
+            ui_rects.push(ui::Rect::solid(tx, ty, tw, 2.0, accent, 0.85));
+            ui_rects.push(ui::Rect::solid(tx, ty + 2.0, tw, 26.0, topbar_bg_f32, 0.96));
+            ui_rects.push(ui::Rect::solid(tx, ty + 27.0, tw, 1.0, accent, 0.25));
 
-            // Borde superior / manija de redimensionamiento
-            ui_rects.push(ui::Rect { x: tx, y: ty, w: tw, h: 2.0, color: accent, alpha: 0.9 });
-
-            // Fondo de la barra de título / pestañas (Header)
-            ui_rects.push(ui::Rect { x: tx, y: ty + 2.0, w: tw, h: 26.0, color: topbar_bg_f32, alpha: 0.95 });
-            ui_rects.push(ui::Rect { x: tx, y: ty + 27.0, w: tw, h: 1.0, color: [accent[0] * 0.4, accent[1] * 0.4, accent[2] * 0.4], alpha: 0.7 });
-
-            // Pestaña Salida
             let out_rect = self.text_state.terminal_tab_output_rect();
             if self.text_state.terminal.active_tab == crate::terminal::TerminalTab::Output {
-                ui_rects.push(ui::Rect { x: out_rect.0, y: out_rect.1, w: out_rect.2, h: out_rect.3, color: bg_f32, alpha: 0.95 });
-                ui_rects.push(ui::Rect { x: out_rect.0, y: out_rect.1 + out_rect.3 - 2.0, w: out_rect.2, h: 2.0, color: accent, alpha: 1.0 });
+                ui_rects.push(
+                    ui::Rect::solid(out_rect.0, out_rect.1, out_rect.2, out_rect.3, bg_f32, 0.96)
+                        .with_radius(6.0)
+                        .with_border(1.0, accent, 0.7),
+                );
             }
 
-            // Pestaña Terminal
             let shell_rect = self.text_state.terminal_tab_shell_rect();
             if self.text_state.terminal.active_tab == crate::terminal::TerminalTab::Shell {
-                ui_rects.push(ui::Rect { x: shell_rect.0, y: shell_rect.1, w: shell_rect.2, h: shell_rect.3, color: bg_f32, alpha: 0.95 });
-                ui_rects.push(ui::Rect { x: shell_rect.0, y: shell_rect.1 + shell_rect.3 - 2.0, w: shell_rect.2, h: 2.0, color: accent, alpha: 1.0 });
+                ui_rects.push(
+                    ui::Rect::solid(shell_rect.0, shell_rect.1, shell_rect.2, shell_rect.3, bg_f32, 0.96)
+                        .with_radius(6.0)
+                        .with_border(1.0, accent, 0.7),
+                );
             }
 
             let in_rect = |(rx, ry, rw, rh): (f32, f32, f32, f32)| {
@@ -1699,258 +1792,211 @@ impl RenderState {
 
             let run_btn = self.text_state.terminal_btn_run_rect();
             let run_hover = in_rect(run_btn);
-            let run_color = if run_hover { [0.22, 0.65, 0.35] } else { [0.18, 0.55, 0.28] };
-            ui_rects.push(ui::Rect { x: run_btn.0, y: run_btn.1, w: run_btn.2, h: run_btn.3, color: run_color, alpha: if run_hover { 1.0 } else { 0.85 } });
+            let run_color = if run_hover { [0.22, 0.68, 0.38] } else { [0.16, 0.56, 0.30] };
+            ui_rects.push(ui::Rect::solid(run_btn.0, run_btn.1, run_btn.2, run_btn.3, run_color, if run_hover { 1.0 } else { 0.88 }).with_radius(6.0));
 
             let stop_btn = self.text_state.terminal_btn_stop_rect();
             let stop_hover = in_rect(stop_btn);
             let stop_color = if self.text_state.terminal.is_running {
-                if stop_hover { [0.85, 0.28, 0.28] } else { [0.75, 0.22, 0.22] }
+                if stop_hover { [0.88, 0.28, 0.32] } else { [0.76, 0.22, 0.26] }
             } else if stop_hover {
-                [0.42, 0.42, 0.46]
+                [0.36, 0.38, 0.46]
             } else {
-                [0.35, 0.35, 0.38]
+                [0.28, 0.30, 0.36]
             };
             let stop_alpha = if self.text_state.terminal.is_running {
                 if stop_hover { 1.0 } else { 0.9 }
             } else {
                 0.5
             };
-            ui_rects.push(ui::Rect { x: stop_btn.0, y: stop_btn.1, w: stop_btn.2, h: stop_btn.3, color: stop_color, alpha: stop_alpha });
+            ui_rects.push(ui::Rect::solid(stop_btn.0, stop_btn.1, stop_btn.2, stop_btn.3, stop_color, stop_alpha).with_radius(6.0));
 
             let clear_btn = self.text_state.terminal_btn_clear_rect();
             let clear_hover = in_rect(clear_btn);
-            let clear_color = if clear_hover { [0.36, 0.38, 0.48] } else { [0.28, 0.30, 0.38] };
-            ui_rects.push(ui::Rect { x: clear_btn.0, y: clear_btn.1, w: clear_btn.2, h: clear_btn.3, color: clear_color, alpha: if clear_hover { 0.9 } else { 0.7 } });
+            let clear_color = if clear_hover { [0.32, 0.36, 0.48] } else { [0.23, 0.26, 0.35] };
+            ui_rects.push(ui::Rect::solid(clear_btn.0, clear_btn.1, clear_btn.2, clear_btn.3, clear_color, if clear_hover { 0.95 } else { 0.78 }).with_radius(6.0));
 
             let z_out_btn = self.text_state.terminal_btn_zoom_out_rect();
             let z_out_hover = in_rect(z_out_btn);
-            let z_out_color = if z_out_hover { [0.30, 0.33, 0.42] } else { [0.22, 0.24, 0.30] };
-            ui_rects.push(ui::Rect { x: z_out_btn.0, y: z_out_btn.1, w: z_out_btn.2, h: z_out_btn.3, color: z_out_color, alpha: if z_out_hover { 0.95 } else { 0.7 } });
+            let z_out_color = if z_out_hover { [0.30, 0.34, 0.45] } else { [0.20, 0.23, 0.31] };
+            ui_rects.push(ui::Rect::solid(z_out_btn.0, z_out_btn.1, z_out_btn.2, z_out_btn.3, z_out_color, if z_out_hover { 0.95 } else { 0.75 }).with_radius(5.0));
 
             let z_lbl_btn = self.text_state.terminal_btn_zoom_label_rect();
             let z_lbl_hover = in_rect(z_lbl_btn);
-            let z_lbl_color = if z_lbl_hover { [0.26, 0.28, 0.38] } else { [0.18, 0.20, 0.26] };
-            ui_rects.push(ui::Rect { x: z_lbl_btn.0, y: z_lbl_btn.1, w: z_lbl_btn.2, h: z_lbl_btn.3, color: z_lbl_color, alpha: if z_lbl_hover { 0.95 } else { 0.7 } });
+            let z_lbl_color = if z_lbl_hover { [0.26, 0.30, 0.40] } else { [0.17, 0.19, 0.26] };
+            ui_rects.push(ui::Rect::solid(z_lbl_btn.0, z_lbl_btn.1, z_lbl_btn.2, z_lbl_btn.3, z_lbl_color, if z_lbl_hover { 0.95 } else { 0.75 }).with_radius(5.0));
 
             let z_in_btn = self.text_state.terminal_btn_zoom_in_rect();
             let z_in_hover = in_rect(z_in_btn);
-            let z_in_color = if z_in_hover { [0.30, 0.33, 0.42] } else { [0.22, 0.24, 0.30] };
-            ui_rects.push(ui::Rect { x: z_in_btn.0, y: z_in_btn.1, w: z_in_btn.2, h: z_in_btn.3, color: z_in_color, alpha: if z_in_hover { 0.95 } else { 0.7 } });
+            let z_in_color = if z_in_hover { [0.30, 0.34, 0.45] } else { [0.20, 0.23, 0.31] };
+            ui_rects.push(ui::Rect::solid(z_in_btn.0, z_in_btn.1, z_in_btn.2, z_in_btn.3, z_in_color, if z_in_hover { 0.95 } else { 0.75 }).with_radius(5.0));
 
             let close_btn = self.text_state.terminal_btn_close_rect();
             let close_hover = in_rect(close_btn);
-            let close_color = if close_hover { [0.70, 0.25, 0.25] } else { [0.55, 0.22, 0.22] };
-            ui_rects.push(ui::Rect { x: close_btn.0, y: close_btn.1, w: close_btn.2, h: close_btn.3, color: close_color, alpha: if close_hover { 0.95 } else { 0.7 } });
+            let close_color = if close_hover { [0.82, 0.24, 0.30] } else { [0.58, 0.20, 0.24] };
+            ui_rects.push(ui::Rect::solid(close_btn.0, close_btn.1, close_btn.2, close_btn.3, close_color, if close_hover { 0.98 } else { 0.75 }).with_radius(6.0));
 
-            // Scrollbar track y thumb de la terminal
+            // Scrollbar track y thumb redondeado de la terminal
             let lines = self.text_state.terminal.active_lines();
             let (_cx, _cy, _cw, ch) = self.text_state.terminal_content_rect();
             let line_height = self.text_state.terminal.eff_line_height();
             let visible_lines = (ch / line_height).floor() as usize;
             if lines.len() > visible_lines && visible_lines > 0 {
                 let sb_rect = self.text_state.terminal_scrollbar_rect();
-                ui_rects.push(ui::Rect { x: sb_rect.0, y: sb_rect.1, w: sb_rect.2, h: sb_rect.3, color: [0.2, 0.2, 0.25], alpha: 0.3 });
+                ui_rects.push(ui::Rect::solid(sb_rect.0, sb_rect.1, sb_rect.2, sb_rect.3, [0.2, 0.2, 0.25], 0.3).with_radius(3.0));
                 let ratio = visible_lines as f32 / lines.len() as f32;
                 let thumb_h = (sb_rect.3 * ratio).max(16.0);
                 let max_scroll = lines.len() - visible_lines;
                 let scroll = self.text_state.terminal.active_scroll().min(max_scroll);
                 let scroll_ratio = scroll as f32 / max_scroll as f32;
                 let thumb_y = sb_rect.1 + (sb_rect.3 - thumb_h) * scroll_ratio;
-                ui_rects.push(ui::Rect { x: sb_rect.0, y: thumb_y, w: sb_rect.2, h: thumb_h, color: accent, alpha: 0.65 });
+                ui_rects.push(ui::Rect::solid(sb_rect.0, thumb_y, sb_rect.2, thumb_h, accent, 0.75).with_radius(3.0));
             }
 
             // Barra de entrada inferior (Input bar)
             let (_ix, iy, iw, ih) = self.text_state.terminal_input_rect();
-            ui_rects.push(ui::Rect { x: 0.0, y: iy, w: iw, h: ih, color: [bg_f32[0] * 0.8, bg_f32[1] * 0.8, bg_f32[2] * 0.8], alpha: 0.95 });
-            ui_rects.push(ui::Rect { x: 0.0, y: iy, w: iw, h: 1.0, color: [0.3, 0.35, 0.45], alpha: 0.5 });
+            ui_rects.push(ui::Rect::solid(0.0, iy, iw, ih, [bg_f32[0] * 0.8, bg_f32[1] * 0.8, bg_f32[2] * 0.8], 0.96));
+            ui_rects.push(ui::Rect::solid(0.0, iy, iw, 1.0, accent, 0.28));
 
-            // Cursor parpadeante escalado con el zoom actual de la terminal
             if self.text_state.terminal_focused && blink_on {
                 let cursor_x = self.text_state.terminal_input_cursor_x();
                 let cursor_h = self.text_state.terminal.eff_line_height().min(20.0);
-                ui_rects.push(ui::Rect { x: cursor_x, y: iy + 5.0, w: 2.0, h: cursor_h, color: accent, alpha: 1.0 });
+                ui_rects.push(ui::Rect::solid(cursor_x, iy + 5.0, 2.0, cursor_h, accent, 1.0).with_radius(1.0));
             }
         }
 
-        // --- CAPA OVERLAY: Paneles flotantes, menús, prompts, autocompletado y tooltips ---
+        // --- CAPA OVERLAY: Tarjetas flotantes redondeadas con sombras/halos neón y animaciones CSS ---
         let mut overlay_rects: Vec<ui::Rect> = Vec::new();
         let mut picker_overlay_rects: Vec<ui::Rect> = Vec::new();
 
-        // Popup de autocompletado LSP con tarjeta oscura + borde + fila seleccionada
+        // Popup de autocompletado LSP redondeado
         if let Some((cx, cy, cw, ch)) = self.text_state.completion_rect() {
-            let menu_bg = self.text_state.settings.menu_bg_rgb();
-            let menu_alpha = self.text_state.settings.menu_opacity.max(0.92);
-            overlay_rects.push(ui::Rect {
-                x: cx - 1.0,
-                y: cy - 1.0,
-                w: cw + 2.0,
-                h: ch + 2.0,
-                color: [0.28, 0.32, 0.44],
-                alpha: menu_alpha,
-            });
-            overlay_rects.push(ui::Rect {
-                x: cx,
-                y: cy,
-                w: cw,
-                h: ch,
-                color: menu_bg,
-                alpha: menu_alpha,
-            });
+            overlay_rects.push(style_rect(cx, cy, cw, ch, &css.popup, 1.0, 0.1));
             if let Some((rx, ry, rw, rh)) = self.text_state.completion_selected_row_rect() {
-                overlay_rects.push(ui::Rect {
-                    x: rx,
-                    y: ry,
-                    w: rw,
-                    h: rh,
-                    color: lighten(menu_bg, 0.14),
-                    alpha: menu_alpha,
-                });
-                overlay_rects.push(ui::Rect {
-                    x: rx,
-                    y: ry,
-                    w: 3.0,
-                    h: rh,
-                    color: accent,
-                    alpha: 1.0,
-                });
+                overlay_rects.push(
+                    style_rect(rx + 2.0, ry, rw - 4.0, rh, &css.menu_item_hover, 0.96, 0.0)
+                        .with_border(1.0, accent, 0.55),
+                );
             }
         }
 
         if self.text_state.panel_open() {
             let (px, py, pw, ph) = self.text_state.panel_rect();
             let menu_alpha = self.text_state.settings.menu_opacity;
-            overlay_rects.push(ui::Rect { x: px - 1.0, y: py - 1.0, w: pw + 2.0, h: ph + 2.0, color: [0.22, 0.25, 0.32], alpha: (0.9 * menu_alpha).min(0.85) });
-            overlay_rects.push(ui::Rect { x: px, y: py, w: pw, h: ph, color: [0.08, 0.08, 0.10], alpha: menu_alpha });
+            let mut p_card = style_rect(px, py, pw, ph, &css.panel, menu_alpha, 0.25);
+            p_card.alpha = menu_alpha.min(css.panel.opacity);
+            overlay_rects.push(p_card);
 
             if let Some((hx, hy, hw, hh)) = self.text_state.panel_hover_row_rect(mx, my) {
-                overlay_rects.push(ui::Rect {
-                    x: hx,
-                    y: hy,
-                    w: hw,
-                    h: hh,
-                    color: lighten(topbar_bg, 0.10),
-                    alpha: (0.9 * menu_alpha).min(0.85),
-                });
-                overlay_rects.push(ui::Rect {
-                    x: hx,
-                    y: hy,
-                    w: 3.0,
-                    h: hh,
-                    color: accent,
-                    alpha: topbar_alpha,
-                });
+                overlay_rects.push(style_rect(hx + 2.0, hy, hw - 4.0, hh, &css.menu_item_hover, menu_alpha, 0.0));
+                overlay_rects.push(
+                    ui::Rect::solid(hx + 3.0, hy + 4.0, 3.0, (hh - 8.0).max(6.0), accent, 1.0)
+                        .with_radius(1.5),
+                );
             }
         }
 
         if self.text_state.picker_open() {
             let (px, py, pw, ph) = self.text_state.picker_rect();
             let menu_alpha = self.text_state.settings.menu_opacity;
-            overlay_rects.push(ui::Rect { x: px - 1.0, y: py - 1.0, w: pw + 2.0, h: ph + 2.0, color: [0.28, 0.32, 0.42], alpha: menu_alpha });
-            overlay_rects.push(ui::Rect { x: px, y: py, w: pw, h: ph, color: [0.08, 0.08, 0.10], alpha: menu_alpha });
+            overlay_rects.push(style_rect(px, py, pw, ph, &css.panel, menu_alpha, 0.35));
         }
 
         if self.text_state.prompt_open() {
             let (qx, qy, qw, qh) = self.text_state.prompt_rect();
             let menu_alpha = self.text_state.settings.menu_opacity.max(0.94);
-            overlay_rects.push(ui::Rect { x: qx - 1.0, y: qy - 1.0, w: qw + 2.0, h: qh + 2.0, color: accent, alpha: 0.75 });
-            overlay_rects.push(ui::Rect { x: qx, y: qy, w: qw, h: qh, color: [0.08, 0.09, 0.12], alpha: menu_alpha });
-            // Franja inferior interactiva para botón(es) de acción
+            overlay_rects.push(style_rect(qx, qy, qw, qh, &css.prompt, menu_alpha, 0.4));
             let hit = self.text_state.prompt_hit_test(mx, my);
             if self.text_state.prompt_purpose() == Some(editor::PromptPurpose::Replace) {
                 let half_w = (qw - 32.0) * 0.5;
                 let left_hover = matches!(hit, Some(editor::PromptHit::Button));
                 let right_hover = matches!(hit, Some(editor::PromptHit::SecondaryButton));
-                overlay_rects.push(ui::Rect {
-                    x: qx + 12.0,
-                    y: qy + qh - 34.0,
-                    w: half_w,
-                    h: 24.0,
-                    color: if left_hover { accent } else { lighten(topbar_bg, 0.10) },
-                    alpha: if left_hover { 0.45 } else { 0.85 },
-                });
-                overlay_rects.push(ui::Rect {
-                    x: qx + 20.0 + half_w,
-                    y: qy + qh - 34.0,
-                    w: half_w,
-                    h: 24.0,
-                    color: if right_hover { accent } else { lighten(topbar_bg, 0.10) },
-                    alpha: if right_hover { 0.45 } else { 0.85 },
-                });
+                overlay_rects.push(
+                    ui::Rect::solid(
+                        qx + 12.0,
+                        qy + qh - 34.0,
+                        half_w,
+                        24.0,
+                        if left_hover { accent } else { lighten(css.prompt.bg, 0.10) },
+                        if left_hover { 0.55 } else { 0.90 },
+                    )
+                    .with_radius(7.0)
+                    .with_border(1.0, accent, if left_hover { 0.95 } else { 0.40 }),
+                );
+                overlay_rects.push(
+                    ui::Rect::solid(
+                        qx + 20.0 + half_w,
+                        qy + qh - 34.0,
+                        half_w,
+                        24.0,
+                        if right_hover { accent } else { lighten(css.prompt.bg, 0.10) },
+                        if right_hover { 0.55 } else { 0.90 },
+                    )
+                    .with_radius(7.0)
+                    .with_border(1.0, accent, if right_hover { 0.95 } else { 0.40 }),
+                );
             } else {
                 let btn_hover = matches!(hit, Some(editor::PromptHit::Button));
-                overlay_rects.push(ui::Rect {
-                    x: qx + 12.0,
-                    y: qy + qh - 34.0,
-                    w: qw - 24.0,
-                    h: 24.0,
-                    color: if btn_hover { accent } else { lighten(topbar_bg, 0.10) },
-                    alpha: if btn_hover { 0.45 } else { 0.85 },
-                });
+                overlay_rects.push(
+                    ui::Rect::solid(
+                        qx + 12.0,
+                        qy + qh - 34.0,
+                        qw - 24.0,
+                        24.0,
+                        if btn_hover { accent } else { lighten(css.prompt.bg, 0.10) },
+                        if btn_hover { 0.55 } else { 0.90 },
+                    )
+                    .with_radius(7.0)
+                    .with_border(1.0, accent, if btn_hover { 0.95 } else { 0.40 }),
+                );
             }
         }
 
+        // Menús desplegables modernos: esquinas redondeadas, sombra suave, animación pop/fade y filas tipo pill
         if self.text_state.menu_open() {
             let (mx_menu, my_menu, mw_menu, mh_menu) = self.text_state.menu_rect();
-            let menu_bg = self.text_state.settings.menu_bg_rgb();
-            let menu_alpha = self.text_state.settings.menu_opacity;
-            let menu_border_color = if self.text_state.settings.is_rgb_active(settings::RgbElement::Menus) {
-                crate::color::chroma_rgb_f32(t, 10.0)
-            } else {
-                [0.26, 0.30, 0.40]
-            };
+            let anim_p = self.text_state.menu_anim_progress();
+            let menu_alpha = self.text_state.settings.menu_opacity * anim_p;
+            let slide_y = my_menu - (1.0 - anim_p) * 6.0;
+            let anim_h = mh_menu * (0.94 + 0.06 * anim_p);
 
-            overlay_rects.push(ui::Rect {
-                x: mx_menu - 2.0,
-                y: my_menu - 1.0,
-                w: mw_menu + 4.0,
-                h: mh_menu + 3.0,
-                color: [0.02, 0.02, 0.03],
-                alpha: (0.7 * menu_alpha).min(0.7),
-            });
-            overlay_rects.push(ui::Rect {
-                x: mx_menu - 1.0,
-                y: my_menu,
-                w: mw_menu + 2.0,
-                h: mh_menu + 1.0,
-                color: menu_border_color,
-                alpha: menu_alpha,
-            });
-            overlay_rects.push(ui::Rect {
-                x: mx_menu,
-                y: my_menu,
-                w: mw_menu,
-                h: mh_menu,
-                color: menu_bg,
-                alpha: menu_alpha,
-            });
+            let mut card = style_rect(mx_menu, slide_y + 2.0, mw_menu, anim_h, &css.menu, menu_alpha, 0.0);
+            card.color = self.text_state.settings.menu_bg_rgb();
+            if self.text_state.settings.is_rgb_active(settings::RgbElement::Menus) {
+                let rgb_c = crate::color::chroma_rgb_f32(t, 10.0);
+                card = card.with_border(1.5, rgb_c, menu_alpha).with_shadow(18.0, rgb_c, 0.35 * anim_p);
+            }
+            overlay_rects.push(card);
 
             if mx >= mx_menu && mx <= mx_menu + mw_menu && my >= my_menu + 6.0 && my <= my_menu + mh_menu - 6.0 {
                 let row_idx = ((my - my_menu - 6.0) / editor::MENU_ROW_HEIGHT) as usize;
                 if row_idx < self.text_state.menu_rows_count() {
-                    let row_y = my_menu + 6.0 + row_idx as f32 * editor::MENU_ROW_HEIGHT;
-                    overlay_rects.push(ui::Rect {
-                        x: mx_menu + 4.0,
-                        y: row_y,
-                        w: mw_menu - 8.0,
-                        h: editor::MENU_ROW_HEIGHT,
-                        color: lighten(menu_bg, 0.12),
-                        alpha: menu_alpha,
-                    });
-                    overlay_rects.push(ui::Rect {
-                        x: mx_menu + 4.0,
-                        y: row_y,
-                        w: 3.0,
-                        h: editor::MENU_ROW_HEIGHT,
-                        color: accent,
-                        alpha: 1.0,
-                    });
+                    let row_y = slide_y + 8.0 + row_idx as f32 * editor::MENU_ROW_HEIGHT;
+                    overlay_rects.push(style_rect(
+                        mx_menu + 5.0,
+                        row_y,
+                        mw_menu - 10.0,
+                        editor::MENU_ROW_HEIGHT,
+                        &css.menu_item_hover,
+                        menu_alpha,
+                        0.0,
+                    ));
+                    overlay_rects.push(
+                        ui::Rect::solid(
+                            mx_menu + 7.0,
+                            row_y + 4.0,
+                            3.0,
+                            editor::MENU_ROW_HEIGHT - 8.0,
+                            accent,
+                            anim_p,
+                        )
+                        .with_radius(1.5),
+                    );
                 }
             }
         }
 
-        // Indicadores del selector de color (van en picker_overlay_rects para dibujarse
-        // ENCIMA de sv_quad y hue_quad, no debajo de ellos).
+        // Indicadores del selector de color
         if self.text_state.picker_open() {
             let hue = self.text_state.picker_hue();
             let sat = self.text_state.picker_sat();
@@ -1961,41 +2007,42 @@ impl RenderState {
             let cx = (sx + sat * sw).clamp(sx, sx + sw);
             let cy = (sy + (1.0 - val) * sh).clamp(sy, sy + sh);
 
-            picker_overlay_rects.push(ui::Rect { x: cx - 7.0, y: cy - 1.0, w: 14.0, h: 2.0, color: [0.0, 0.0, 0.0], alpha: 0.85 });
-            picker_overlay_rects.push(ui::Rect { x: cx - 1.0, y: cy - 7.0, w: 2.0, h: 14.0, color: [0.0, 0.0, 0.0], alpha: 0.85 });
-            picker_overlay_rects.push(ui::Rect { x: cx - 5.0, y: cy - 5.0, w: 10.0, h: 10.0, color: [1.0, 1.0, 1.0], alpha: 0.95 });
-            picker_overlay_rects.push(ui::Rect { x: cx - 4.0, y: cy - 4.0, w: 8.0, h: 8.0, color: [0.0, 0.0, 0.0], alpha: 0.9 });
-            picker_overlay_rects.push(ui::Rect { x: cx - 3.0, y: cy - 3.0, w: 6.0, h: 6.0, color: current_rgb, alpha: 1.0 });
+            picker_overlay_rects.push(
+                ui::Rect::solid(cx - 6.0, cy - 6.0, 12.0, 12.0, current_rgb, 1.0)
+                    .with_radius(6.0)
+                    .with_border(2.0, [1.0, 1.0, 1.0], 0.95)
+                    .with_shadow(6.0, [0.0, 0.0, 0.0], 0.7),
+            );
 
             let (hx, hy, hw, hh) = self.text_state.picker_hue_rect();
             let hx_pos = (hx + (hue / 360.0) * hw).clamp(hx, hx + hw);
-
-            picker_overlay_rects.push(ui::Rect { x: hx_pos - 3.0, y: hy - 2.0, w: 6.0, h: hh + 4.0, color: [0.0, 0.0, 0.0], alpha: 0.9 });
-            picker_overlay_rects.push(ui::Rect { x: hx_pos - 2.0, y: hy - 1.0, w: 4.0, h: hh + 2.0, color: [1.0, 1.0, 1.0], alpha: 1.0 });
             let [hr, hg, hb] = crate::color::hsv_to_rgb(hue, 1.0, 1.0);
-            picker_overlay_rects.push(ui::Rect {
-                x: hx_pos - 1.0,
-                y: hy,
-                w: 2.0,
-                h: hh,
-                color: [hr as f32 / 255.0, hg as f32 / 255.0, hb as f32 / 255.0],
-                alpha: 1.0,
-            });
+            picker_overlay_rects.push(
+                ui::Rect::solid(
+                    hx_pos - 3.0,
+                    hy - 2.0,
+                    6.0,
+                    hh + 4.0,
+                    [hr as f32 / 255.0, hg as f32 / 255.0, hb as f32 / 255.0],
+                    1.0,
+                )
+                .with_radius(3.0)
+                .with_border(1.5, [1.0, 1.0, 1.0], 0.95),
+            );
 
-            // Muestra de vista previa de color (swatch) en la esquina inferior derecha de la tarjeta
             let (px, py, pw, ph) = self.text_state.picker_rect();
             let swatch_x = px + pw - 46.0;
             let swatch_y = py + ph - 36.0;
-            picker_overlay_rects.push(ui::Rect { x: swatch_x - 1.0, y: swatch_y - 1.0, w: 34.0, h: 22.0, color: [0.45, 0.48, 0.56], alpha: 1.0 });
-            picker_overlay_rects.push(ui::Rect { x: swatch_x, y: swatch_y, w: 32.0, h: 20.0, color: current_rgb, alpha: 1.0 });
+            picker_overlay_rects.push(
+                ui::Rect::solid(swatch_x, swatch_y, 34.0, 22.0, current_rgb, 1.0)
+                    .with_radius(6.0)
+                    .with_border(1.0, [0.6, 0.65, 0.75], 0.8),
+            );
         }
 
         if self.text_state.anim_time < self.text_state.tooltip_expiration {
             let (tx, ty) = self.text_state.tooltip_pos;
-            let tw = 400.0;
-            let th = 50.0;
-            overlay_rects.push(ui::Rect { x: tx - 4.0, y: ty - 4.0, w: tw + 8.0, h: th + 8.0, color: [0.1, 0.1, 0.15], alpha: 0.95 });
-            overlay_rects.push(ui::Rect { x: tx - 2.0, y: ty - 2.0, w: tw + 4.0, h: th + 4.0, color: [0.05, 0.05, 0.08], alpha: 0.95 });
+            overlay_rects.push(style_rect(tx - 6.0, ty - 4.0, 412.0, 56.0, &css.tooltip, 1.0, 0.0));
         }
 
         self.ui_pipeline.upload(
@@ -2166,7 +2213,12 @@ fn main() -> Result<()> {
         pollster::block_on(RenderState::new(window.clone(), explicit_video.as_deref()))?;
 
     for file_path in files_to_open {
-        state.open_file_path_opts(std::path::PathBuf::from(file_path), force_create);
+        let p = std::path::PathBuf::from(&file_path);
+        if p.is_dir() {
+            state.text_state.open_folder_in_tree(p);
+        } else {
+            state.open_file_path_opts(p, force_create);
+        }
     }
 
     state.update_window_title();
@@ -2435,6 +2487,53 @@ fn main() -> Result<()> {
                             if state.text_state.menu_open() {
                                 state.text_state.close_menu();
                             }
+                            // Interacción con el explorador de archivos lateral opcional
+                            if let Some(tree_hit) = state.text_state.file_tree.hit_test(
+                                mx,
+                                my,
+                                editor::TOP_OFFSET + 4.0,
+                                state.text_state.editor_bottom(),
+                            ) {
+                                state.text_state.file_tree.filter_focused =
+                                    matches!(tree_hit, file_tree::TreeHit::FilterInput);
+                                match tree_hit {
+                                    file_tree::TreeHit::OpenFolderBtn => state.open_folder(),
+                                    file_tree::TreeHit::RefreshBtn => {
+                                        state.text_state.file_tree.refresh_all();
+                                        state.text_state.rebuild_file_tree_buffer();
+                                    }
+                                    file_tree::TreeHit::CloseBtn => {
+                                        state.text_state.toggle_file_tree();
+                                    }
+                                    file_tree::TreeHit::FilterInput => {
+                                        state.text_state.rebuild_file_tree_buffer();
+                                    }
+                                    file_tree::TreeHit::ClearFilterBtn => {
+                                        state.text_state.file_tree.filter_query.clear();
+                                        state.text_state.file_tree.rebuild_entries();
+                                        state.text_state.rebuild_file_tree_buffer();
+                                    }
+                                    file_tree::TreeHit::Row(idx) => {
+                                        if let Some(entry) =
+                                            state.text_state.file_tree.entries.get(idx).cloned()
+                                        {
+                                            if entry.is_dir {
+                                                state.text_state.file_tree.toggle_dir(&entry.path);
+                                                state.text_state.rebuild_file_tree_buffer();
+                                            } else {
+                                                state.open_file_path(entry.path);
+                                                state.text_state.rebuild_file_tree_buffer();
+                                            }
+                                        }
+                                    }
+                                }
+                                window.request_redraw();
+                                return;
+                            } else if state.text_state.file_tree.filter_focused {
+                                state.text_state.file_tree.filter_focused = false;
+                                state.text_state.rebuild_file_tree_buffer();
+                            }
+
                             if let Some(comp_idx) = state.text_state.completion_hit_test(mx, my) {
                                 state.text_state.completion_select_and_accept(comp_idx);
                                 state.update_window_title();
@@ -2497,6 +2596,25 @@ fn main() -> Result<()> {
                         MouseScrollDelta::PixelDelta(pos) => ((pos.x / 20.0) as f32, (pos.y / 20.0) as f32),
                     };
                     let (mx, my) = state.mouse_pos;
+                    if state.text_state.file_tree.is_open
+                        && mx <= state.text_state.tree_offset_x()
+                        && my >= editor::TOP_OFFSET
+                        && my < state.text_state.editor_bottom()
+                    {
+                        let list_h = (state.text_state.editor_bottom()
+                            - editor::TOP_OFFSET
+                            - file_tree::TREE_HEADER_HEIGHT
+                            - file_tree::TREE_FILTER_HEIGHT)
+                            .max(40.0);
+                        let vis_rows = (list_h / file_tree::TREE_ROW_HEIGHT).floor() as usize;
+                        state
+                            .text_state
+                            .file_tree
+                            .scroll_by(-(raw_y.signum() as isize) * 3, vis_rows);
+                        state.text_state.rebuild_file_tree_buffer();
+                        window.request_redraw();
+                        return;
+                    }
                     if state.text_state.tab_bar_contains(mx, my) {
                         let d = if raw_x.abs() > 0.01 { -raw_x } else { -raw_y };
                         state.text_state.scroll_tabs(d * 48.0);
@@ -2614,6 +2732,62 @@ fn main() -> Result<()> {
                         }
                         window.request_redraw();
                         return;
+                    }
+
+                    // Filtro rápido del explorador de archivos cuando tiene el foco
+                    if state.text_state.file_tree.is_open && state.text_state.file_tree.filter_focused {
+                        match &event.logical_key {
+                            Key::Named(NamedKey::Escape) => {
+                                if !state.text_state.file_tree.filter_query.is_empty() {
+                                    state.text_state.file_tree.filter_query.clear();
+                                    state.text_state.file_tree.rebuild_entries();
+                                } else {
+                                    state.text_state.file_tree.filter_focused = false;
+                                }
+                                state.text_state.rebuild_file_tree_buffer();
+                                window.request_redraw();
+                                return;
+                            }
+                            Key::Named(NamedKey::Enter) => {
+                                if let Some(first_file) = state
+                                    .text_state
+                                    .file_tree
+                                    .entries
+                                    .iter()
+                                    .find(|e| !e.is_dir)
+                                    .cloned()
+                                {
+                                    state.text_state.file_tree.filter_focused = false;
+                                    state.open_file_path(first_file.path);
+                                    state.text_state.rebuild_file_tree_buffer();
+                                }
+                                window.request_redraw();
+                                return;
+                            }
+                            Key::Named(NamedKey::Backspace) => {
+                                state.text_state.file_tree.filter_query.pop();
+                                state.text_state.file_tree.rebuild_entries();
+                                state.text_state.rebuild_file_tree_buffer();
+                                window.request_redraw();
+                                return;
+                            }
+                            _ if !ctrl_only && !alt_only => {
+                                if let Some(text) = &event.text {
+                                    for c in text.chars() {
+                                        if !c.is_control()
+                                            && state.text_state.file_tree.filter_query.chars().count() < 40
+                                        {
+                                            state.text_state.file_tree.filter_query.push(c);
+                                        }
+                                    }
+                                    state.text_state.file_tree.rebuild_entries();
+                                    state.text_state.rebuild_file_tree_buffer();
+                                }
+                                window.request_redraw();
+                                return;
+                            }
+                            _ => {}
+                        }
                     }
 
                     // Prompt modal (Buscar, Reemplazar, Ir a línea, Guardar preset)
@@ -2752,7 +2926,16 @@ fn main() -> Result<()> {
                                     return;
                                 }
                                 "o" => {
-                                    state.open_file();
+                                    if state.modifiers.shift_key() {
+                                        state.open_folder();
+                                    } else {
+                                        state.open_file();
+                                    }
+                                    window.request_redraw();
+                                    return;
+                                }
+                                "e" => {
+                                    state.text_state.toggle_file_tree();
                                     window.request_redraw();
                                     return;
                                 }

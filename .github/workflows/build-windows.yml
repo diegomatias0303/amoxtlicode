@@ -1,0 +1,79 @@
+name: Build & Release Windows
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download FFmpeg 9.1 shared dev libraries (BtbN GPL shared)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $url = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n9.1-latest-win64-gpl-shared-9.1.zip"
+          curl.exe -fsSL -o ffmpeg.zip $url
+          Expand-Archive -Path ffmpeg.zip -DestinationPath ffmpeg_root
+          $ffDir = (Get-ChildItem -Path ffmpeg_root -Directory | Select-Object -First 1).FullName
+          Write-Host "FFmpeg 9.1 extraido en: $ffDir"
+          echo "FFMPEG_DIR=$ffDir" >> $env:GITHUB_ENV
+          echo "FFMPEG_BIN_DIR=$ffDir\bin" >> $env:GITHUB_ENV
+          echo "$ffDir\bin" >> $env:GITHUB_PATH
+          if (Test-Path "C:\Program Files\LLVM\bin") {
+            echo "LIBCLANG_PATH=C:\Program Files\LLVM\bin" >> $env:GITHUB_ENV
+          }
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-ff91-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-ff91-cargo-
+
+      - name: Build and package Windows ZIP + DLLs
+        shell: pwsh
+        run: ./empaquetar.ps1
+
+      - name: Build Windows Installer (.exe) with Inno Setup
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+          }
+          $tag = if ($env:GITHUB_REF_NAME) { $env:GITHUB_REF_NAME } else { "v1.1.0" }
+          & $iscc "/OOutput" "/FInstalar_AmoxliCode_${tag}" "installer.iss"
+
+      - name: Upload Windows packages to Release
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tag = if ($env:GITHUB_REF_NAME) { $env:GITHUB_REF_NAME } else { "v1.1.0" }
+          gh release view $tag 2>$null | Out-Null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $tag --title "AmoxliCode $tag" --generate-notes
+          }
+          $zip = (Get-ChildItem -Filter "AmoxliCode_*_Windows_x64.zip" | Select-Object -First 1).FullName
+          $exe = (Get-ChildItem -Path "Output" -Filter "Instalar_AmoxliCode_*.exe" | Select-Object -First 1).FullName
+          gh release upload $tag $zip $exe --clobber
